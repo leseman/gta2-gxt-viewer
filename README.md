@@ -1,0 +1,146 @@
+# GTA2 GXT Viewer
+
+A small, standalone, read-only viewer for GTA2 `.gxt` game text files. It lists
+every key in a file, decodes the text with GTA2's own character table, and shows
+dialogue speaker codes and formatting markers without modifying the file.
+
+> **No game data is included in this repository.** You must own a copy of GTA2
+> and point the viewer at your own `.gxt` file. The `.gitignore` deliberately
+> excludes `.gxt`, `.sty`, `.gmp`, `.scr`, audio, movie and other game assets.
+
+## Status
+
+The MVP can:
+
+- load a `.gxt` file from the command line, a path field, a native file
+  browser, or drag-and-drop;
+- reopen the last successfully loaded file automatically;
+- list all entries with virtualised scrolling, so large files such as
+  `e.gxt` (2,595 entries) stay responsive;
+- filter entries by all, dialogue lines, numeric keys, or named keys;
+- search keys and decoded text;
+- show the decoded text with GTA2's `#` highlight toggles and `&` menu
+  accelerators rendered inline;
+- render the credits screen with its `#W`/`#B`/`#C`/`#G` colour codes and `*`
+  line breaks;
+- toggle a raw view that keeps the formatting markers visible;
+- show the key, TDAT offset, code-unit count, byte size and speaker for the
+  selected entry;
+- show a hex dump of the raw 16-bit code units;
+- copy the decoded text or the key to the clipboard;
+- show a file overview with language, version, TKEY/TDAT block sizes and a
+  per-speaker entry count.
+
+Planned next:
+
+1. Add a side-by-side comparison of two language files.
+2. Add a full-text export (plain text or CSV).
+3. Add screenshots to the README.
+4. Polish keyboard navigation and the overall UI.
+
+## Requirements
+
+- Rust (stable)
+- macOS, Linux or Windows with a working `eframe`/`egui` backend
+
+The project is being developed and tested on macOS.
+
+## Build and run
+
+From this directory:
+
+```sh
+cargo run --release -- "/path/to/GTA2/data/e.gxt"
+
+# or use the convenience wrapper
+./view-gxt "/path/to/GTA2/data/e.gxt"
+```
+
+Or build the binary and run it directly:
+
+```sh
+cargo build --release
+./target/release/gxt-viewer "/path/to/GTA2/data/e.gxt"
+```
+
+Install it once into `~/.cargo/bin`:
+
+```sh
+cargo install --path . --locked
+gxt-viewer "/path/to/GTA2/data/e.gxt"
+```
+
+If `~/.cargo/bin` is not on your `PATH`, use the full path:
+
+```sh
+~/.cargo/bin/gxt-viewer "/path/to/GTA2/data/e.gxt"
+
+# or, for the current shell:
+export PATH="$HOME/.cargo/bin:$PATH"
+```
+
+You can also launch it without an argument, type a path into the field at the
+top, choose **Browse…**, or drag a `.gxt` file onto the window. If a local
+`data/e.gxt` exists, the viewer loads it automatically when no argument is
+given.
+
+The viewer remembers the last file it loaded successfully and opens it again on
+the next launch. The remembered path is stored in the platform configuration
+directory:
+
+- macOS: `~/Library/Application Support/gxt-viewer/last-file`
+- Linux: `$XDG_CONFIG_HOME/gxt-viewer/last-file`, or `~/.config/...`
+- Windows: `%APPDATA%\gxt-viewer\last-file`
+
+Set `GXT_VIEWER_CONFIG` to a file path to override that location. A command-line
+argument always takes priority over the remembered file.
+
+## GXT format notes
+
+A GTA2 GXT file is a small dictionary:
+
+```text
+"GBL" + language byte + u16 version (100)
+"TKEY" + u32 byte size + entries of (u32 text offset, 8-byte key)
+"TDAT" + u32 byte size + null-terminated UTF-16LE strings
+```
+
+- The language byte is `E`, `F`, `G`, `I`, `S` or `J`.
+- TKEY entries are 12 bytes each; the size must be a multiple of 12.
+- TDAT offsets are relative to the first byte after the TDAT header.
+- Keys are stored alphabetically.
+- Text is not plain UTF-16: codes below `0x100` use GTA2's EFIGS character
+  table. Some strings also use direct Unicode/Latin-1 accented characters.
+- The first 16-bit value of a dialogue string can be a gang speaker/icon code
+  (`0x216B`–`0x217A`). The viewer extracts it and shows the speaker name.
+- `#` toggles the light-blue highlight colour. `&` marks the keyboard
+  accelerator in a menu entry.
+- The `credits` entry is special: it uses `#W`, `#B`, `#C` and `#G` colour
+  codes, and `*` for line breaks. The viewer detects that key and renders the
+  colours instead of treating `#` as a toggle.
+
+The parser is intentionally read-only and never writes to the `.gxt` file.
+
+## Data policy
+
+This is a code-only project. Game files are never committed:
+
+- `data/` is ignored.
+- GXT, STY, GMP, SCR, SDT/RAW, WAV and BIK files are ignored by extension.
+- Put your own game files anywhere outside this repository.
+- The viewer only reads the file you point it at.
+
+## Credits
+
+The GXT parser was developed for research and preservation purposes. It handles
+the standard `e.gxt`/`f.gxt`/`g.gxt`/`i.gxt`/`s.gxt` files as well as the
+smaller `bob_*.gxt` menu files, which share the same binary layout but use a
+different set of keys.
+
+GTA2 is a trademark of Take-Two Interactive. This is an unofficial
+reverse-engineering and preservation tool and is not affiliated with Rockstar
+Games or DMA Design.
+
+## License
+
+MIT. See `LICENSE`.

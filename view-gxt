@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Run the viewer from the source tree.
+#
+# Usage:
+#   ./view-gxt "/path/to/GTA2/data/e.gxt"
+#   ./view-gxt                    # uses data/e.gxt if it exists locally
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+
+if [ "$#" -eq 0 ] && [ -f data/e.gxt ]; then
+    set -- data/e.gxt
+fi
+
+exec cargo run --release --bin gxt-viewer -- "$@"

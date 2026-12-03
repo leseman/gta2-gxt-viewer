@@ -1,0 +1,14 @@
+[package]
+name = "gxt-viewer"
+version = "0.1.0"
+edition = "2021"
+description = "A small read-only viewer for GTA2 GXT game text files"
+license = "MIT"
+publish = false
+
+[dependencies]
+eframe = "0.31"
+rfd = "0.18"
+
+[profile.release]
+opt-level = 2

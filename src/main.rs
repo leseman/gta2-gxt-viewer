@@ -1,0 +1,1092 @@
+//! A small, standalone viewer for GTA2 GXT text files.
+//!
+//! The viewer loads a file chosen by the user, lists its keys and decoded
+//! strings, and shows GTA2's colour and accelerator markers without changing
+//! the file. It never contains or downloads game data.
+
+mod gxt;
+
+use eframe::egui::{self, Color32, FontId, RichText, Stroke};
+use gxt::{styled_runs, GxtEntry, GxtFile};
+use std::path::{Path, PathBuf};
+
+const ROW_HEIGHT: f32 = 46.0;
+
+fn main() -> eframe::Result {
+    let initial_path = std::env::args_os().nth(1).map(PathBuf::from);
+
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("icon.png"))
+        .expect("The built-in application icon should be a valid PNG");
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1080.0, 760.0])
+            .with_min_inner_size([720.0, 480.0])
+            .with_icon(icon),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "GTA2 GXT Viewer",
+        options,
+        Box::new(move |_cc| Ok(Box::new(App::new(initial_path)))),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Entries,
+    Overview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryFilter {
+    All,
+    Dialogue,
+    Numeric,
+    Named,
+}
+
+impl EntryFilter {
+    const ALL: [Self; 4] = [Self::All, Self::Dialogue, Self::Numeric, Self::Named];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Dialogue => "Dialogue",
+            Self::Numeric => "Numeric keys",
+            Self::Named => "Named keys",
+        }
+    }
+}
+
+struct App {
+    path_field: String,
+    loaded_path: Option<PathBuf>,
+    file_size: usize,
+    gxt: Option<GxtFile>,
+    error: Option<String>,
+    notice: Option<String>,
+    tab: Tab,
+    query: String,
+    filter: EntryFilter,
+    filtered: Vec<usize>,
+    selected: usize,
+    show_markers: bool,
+}
+
+impl App {
+    fn new(initial_path: Option<PathBuf>) -> Self {
+        Self::new_inner(initial_path, true)
+    }
+
+    fn new_inner(initial_path: Option<PathBuf>, restore_last: bool) -> Self {
+        let mut app = Self {
+            path_field: String::new(),
+            loaded_path: None,
+            file_size: 0,
+            gxt: None,
+            error: None,
+            notice: None,
+            tab: Tab::Entries,
+            query: String::new(),
+            filter: EntryFilter::All,
+            filtered: Vec::new(),
+            selected: 0,
+            show_markers: false,
+        };
+
+        let restored = restore_last.then(restore_last_path).flatten();
+        let default_path = PathBuf::from("data/e.gxt");
+        let path = initial_path
+            .or(restored)
+            .or_else(|| default_path.exists().then_some(default_path));
+        if let Some(path) = path {
+            app.load_path(path);
+        }
+        app
+    }
+
+    fn load_path(&mut self, path: PathBuf) {
+        let display_path = path.display().to_string();
+        self.path_field = display_path.clone();
+
+        let data = match std::fs::read(&path) {
+            Ok(data) => data,
+            Err(error) => {
+                self.file_size = 0;
+                self.gxt = None;
+                self.filtered.clear();
+                self.loaded_path = Some(path);
+                self.notice = None;
+                self.error = Some(format!("Could not read {display_path}: {error}"));
+                return;
+            }
+        };
+
+        self.file_size = data.len();
+        match GxtFile::parse(&data) {
+            Ok(gxt) => {
+                self.notice = Some(format!(
+                    "Loaded {} entries ({} dialogue).",
+                    gxt.entries.len(),
+                    gxt.dialogue_count()
+                ));
+                self.gxt = Some(gxt);
+                self.error = None;
+                self.selected = 0;
+                self.recompute_filter();
+                self.ensure_selection();
+                remember_last_path(&path);
+                self.loaded_path = Some(path);
+            }
+            Err(error) => {
+                self.gxt = None;
+                self.filtered.clear();
+                self.loaded_path = Some(path);
+                self.notice = None;
+                self.error = Some(error);
+            }
+        }
+    }
+
+    fn browse_for_file(&mut self) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Open a GTA2 GXT file")
+            .add_filter("GTA2 GXT files", &["gxt"])
+            .add_filter("All files", &["*"]);
+        if let Some(parent) = self.loaded_path.as_ref().and_then(|path| path.parent()) {
+            dialog = dialog.set_directory(parent);
+        }
+        if let Some(path) = dialog.pick_file() {
+            self.load_path(path);
+        }
+    }
+
+    fn recompute_filter(&mut self) {
+        let Some(gxt) = &self.gxt else {
+            self.filtered.clear();
+            return;
+        };
+
+        let query = self.query.trim().to_lowercase();
+        self.filtered = gxt
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                let matches_filter = match self.filter {
+                    EntryFilter::All => true,
+                    EntryFilter::Dialogue => entry.speaker.is_some(),
+                    EntryFilter::Numeric => is_numeric_key(&entry.key),
+                    EntryFilter::Named => !is_numeric_key(&entry.key),
+                };
+                if !matches_filter {
+                    return false;
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                entry.key.to_lowercase().contains(&query)
+                    || entry.plain_text().to_lowercase().contains(&query)
+            })
+            .map(|(index, _)| index)
+            .collect();
+    }
+
+    fn ensure_selection(&mut self) {
+        if self.filtered.is_empty() {
+            return;
+        }
+        if !self.filtered.contains(&self.selected) {
+            self.selected = self.filtered[0];
+        }
+    }
+
+    fn toolbar(&mut self, ctx: &egui::Context) {
+        let mut load_requested = false;
+        let mut browse_requested = false;
+
+        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+            ui.add_space(5.0);
+            ui.horizontal(|ui| {
+                ui.label("GXT file");
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.path_field)
+                        .hint_text("Path to e.gxt or another .gxt file")
+                        .desired_width((ui.available_width() - 180.0).max(220.0)),
+                );
+                let entered =
+                    edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                if ui.button("Load").clicked() || entered {
+                    load_requested = true;
+                }
+                if ui.button("Browse…").clicked() {
+                    browse_requested = true;
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::Entries, "Entries");
+                ui.selectable_value(&mut self.tab, Tab::Overview, "Overview");
+
+                if let Some(path) = &self.loaded_path {
+                    ui.separator();
+                    ui.label(format!(
+                        "{}  •  {}  •  {}",
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string()),
+                        format_bytes(self.file_size),
+                        self.gxt
+                            .as_ref()
+                            .map(|gxt| format!("GBL{} v{}", gxt.language.code(), gxt.version))
+                            .unwrap_or_else(|| "not parsed".to_string()),
+                    ));
+                }
+            });
+
+            if let Some(error) = &self.error {
+                ui.colored_label(Color32::from_rgb(235, 110, 110), error);
+            }
+            if let Some(notice) = &self.notice {
+                ui.colored_label(Color32::from_rgb(120, 200, 120), notice);
+            }
+            ui.add_space(3.0);
+        });
+
+        if browse_requested {
+            self.browse_for_file();
+        } else if load_requested {
+            let path = self.path_field.trim().to_string();
+            if path.is_empty() {
+                self.error = Some("Enter the path to a .gxt file.".to_string());
+            } else {
+                self.load_path(PathBuf::from(path));
+            }
+        }
+    }
+
+    fn entries_tab(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("entry-list")
+            .resizable(true)
+            .default_width(330.0)
+            .show(ctx, |ui| self.entry_list(ui));
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| self.entry_detail(ui));
+        });
+    }
+
+    fn entry_list(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Entries");
+        ui.add_space(4.0);
+
+        let mut filter_changed = ui
+            .add(
+                egui::TextEdit::singleline(&mut self.query)
+                    .hint_text("Filter by key or text…")
+                    .desired_width(f32::INFINITY),
+            )
+            .changed();
+
+        ui.horizontal_wrapped(|ui| {
+            for filter in EntryFilter::ALL {
+                filter_changed |= ui
+                    .selectable_value(&mut self.filter, filter, filter.label())
+                    .changed();
+            }
+        });
+
+        if filter_changed {
+            self.recompute_filter();
+            self.ensure_selection();
+        }
+
+        let total = self.gxt.as_ref().map(|gxt| gxt.entries.len()).unwrap_or(0);
+        ui.label(format!("{} of {total} entries", self.filtered.len()));
+        ui.separator();
+
+        if self.gxt.is_none() {
+            ui.label("Load a .gxt file to browse its entries.");
+            return;
+        }
+
+        if self.filtered.is_empty() {
+            ui.label("No entries match the current filter.");
+            return;
+        }
+
+        let mut clicked = None;
+        {
+            let entries = &self.gxt.as_ref().expect("checked above").entries;
+            let filtered = &self.filtered;
+            let selected = self.selected;
+            let visuals = ui.visuals().clone();
+
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show_rows(ui, ROW_HEIGHT, filtered.len(), |ui, rows| {
+                    for row in rows {
+                        let index = filtered[row];
+                        let entry = &entries[index];
+                        let job = entry_row_job(
+                            entry,
+                            visuals.text_color(),
+                            visuals.weak_text_color(),
+                            visuals.warn_fg_color,
+                        );
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), ROW_HEIGHT - 4.0],
+                                egui::SelectableLabel::new(selected == index, job),
+                            )
+                            .clicked()
+                        {
+                            clicked = Some(index);
+                        }
+                    }
+                });
+        }
+
+        if let Some(index) = clicked {
+            self.selected = index;
+        }
+    }
+
+    fn entry_detail(&mut self, ui: &mut egui::Ui) {
+        let entry_count = self.gxt.as_ref().map(|gxt| gxt.entries.len()).unwrap_or(0);
+        if entry_count == 0 {
+            empty_state(ui);
+            return;
+        }
+
+        if self.filtered.is_empty() {
+            ui.heading("No matching entries");
+            ui.add_space(6.0);
+            ui.label("Clear the search box or choose a different filter.");
+            return;
+        }
+
+        let position = self
+            .filtered
+            .iter()
+            .position(|&index| index == self.selected)
+            .unwrap_or(0);
+        let mut target = None;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(position > 0, egui::Button::new("◀ Previous"))
+                .clicked()
+            {
+                target = position
+                    .checked_sub(1)
+                    .and_then(|previous| self.filtered.get(previous).copied());
+            }
+            if ui
+                .add_enabled(
+                    position + 1 < self.filtered.len(),
+                    egui::Button::new("Next ▶"),
+                )
+                .clicked()
+            {
+                target = self.filtered.get(position + 1).copied();
+            }
+            ui.label(format!("{} / {}", position + 1, self.filtered.len()));
+            ui.separator();
+            ui.label(format!("{entry_count} entries in file"));
+        });
+        if let Some(index) = target {
+            self.selected = index;
+        }
+
+        let Some(entry) = self
+            .gxt
+            .as_ref()
+            .and_then(|gxt| gxt.entries.get(self.selected))
+            .cloned()
+        else {
+            return;
+        };
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(entry.key.as_str());
+            if let Some(speaker) = entry.speaker {
+                let name = speaker
+                    .name()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| speaker.label());
+                ui.label(RichText::new(name).strong().color(SPEAKER_COLOUR));
+                ui.monospace(format!("0x{:04X}", speaker.code));
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("TDAT offset 0x{:X}", entry.offset));
+            ui.separator();
+            ui.label(format!("{} code units", entry.raw_units.len()));
+            ui.separator();
+            ui.label(format!("{} bytes", entry.byte_len()));
+            ui.separator();
+            ui.label(if entry.speaker.is_some() {
+                "Dialogue line"
+            } else {
+                "Plain string"
+            });
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Copy text").clicked() {
+                ui.ctx().copy_text(entry.plain_text());
+                self.notice = Some("Copied the decoded text.".to_string());
+            }
+            if ui.button("Copy key").clicked() {
+                ui.ctx().copy_text(entry.key.clone());
+                self.notice = Some("Copied the key.".to_string());
+            }
+            ui.checkbox(&mut self.show_markers, "Show formatting markers");
+            let hint = if is_credits_key(&entry.key) {
+                "#W/#B/#C/#G = colours   * = line break"
+            } else {
+                "# = highlight toggle   & = menu accelerator"
+            };
+            ui.label(RichText::new(hint).small().weak());
+        });
+
+        ui.add_space(6.0);
+        ui.label(RichText::new("Text").strong());
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if entry.text.is_empty() {
+                ui.label(RichText::new("(empty string)").italics().weak());
+            } else {
+                let width = ui.available_width();
+                let job = text_job(
+                    &entry.text,
+                    self.show_markers,
+                    width,
+                    ui.visuals().text_color(),
+                    ui.visuals().hyperlink_color,
+                    is_credits_key(&entry.key),
+                );
+                ui.add(egui::Label::new(job).selectable(true).wrap());
+            }
+        });
+
+        ui.add_space(8.0);
+        egui::CollapsingHeader::new("Raw code units")
+            .default_open(false)
+            .show(ui, |ui| {
+                if entry.raw_units.is_empty() {
+                    ui.label(RichText::new("(no code units)").italics().weak());
+                } else {
+                    ui.add(
+                        egui::Label::new(RichText::new(entry.hex_units()).monospace().size(12.0))
+                            .selectable(true)
+                            .wrap(),
+                    );
+                }
+            });
+    }
+
+    fn overview(&mut self, ui: &mut egui::Ui) {
+        let Some(gxt) = &self.gxt else {
+            empty_state(ui);
+            return;
+        };
+
+        let numeric = gxt
+            .entries
+            .iter()
+            .filter(|entry| is_numeric_key(&entry.key))
+            .count();
+        let named = gxt.entries.len() - numeric;
+
+        ui.heading("File overview");
+        ui.add_space(4.0);
+
+        egui::Grid::new("file-overview")
+            .num_columns(2)
+            .spacing([14.0, 5.0])
+            .show(ui, |ui| {
+                ui.label("Path");
+                ui.monospace(
+                    self.loaded_path
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_default(),
+                );
+                ui.end_row();
+
+                ui.label("Language");
+                ui.monospace(format!(
+                    "{} ({})",
+                    gxt.language.label(),
+                    gxt.language.code()
+                ));
+                ui.end_row();
+
+                ui.label("Version");
+                ui.monospace(gxt.version.to_string());
+                ui.end_row();
+
+                ui.label("File size");
+                ui.monospace(format_bytes(self.file_size));
+                ui.end_row();
+
+                ui.label("Entries");
+                ui.monospace(gxt.entries.len().to_string());
+                ui.end_row();
+
+                ui.label("Dialogue lines");
+                ui.monospace(gxt.dialogue_count().to_string());
+                ui.end_row();
+
+                ui.label("Numeric keys");
+                ui.monospace(numeric.to_string());
+                ui.end_row();
+
+                ui.label("Named keys");
+                ui.monospace(named.to_string());
+                ui.end_row();
+
+                ui.label("TKEY block");
+                ui.monospace(format!(
+                    "0x{:X}, {}",
+                    gxt.tkey_offset,
+                    format_bytes(gxt.tkey_size)
+                ));
+                ui.end_row();
+
+                ui.label("TDAT block");
+                ui.monospace(format!(
+                    "0x{:X}, {}",
+                    gxt.tdat_offset,
+                    format_bytes(gxt.tdat_size)
+                ));
+                ui.end_row();
+            });
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.heading("Speakers");
+        ui.add_space(4.0);
+
+        let mut speakers = gxt.speaker_counts();
+        speakers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        if speakers.is_empty() {
+            ui.label("No dialogue speaker codes were found in this file.");
+        } else {
+            egui::Grid::new("speaker-table")
+                .num_columns(2)
+                .striped(true)
+                .spacing([20.0, 4.0])
+                .show(ui, |ui| {
+                    ui.strong("Speaker");
+                    ui.strong("Entries");
+                    ui.end_row();
+                    for (speaker, count) in &speakers {
+                        ui.monospace(speaker);
+                        ui.monospace(count.to_string());
+                        ui.end_row();
+                    }
+                });
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.heading("Format notes");
+        ui.add_space(4.0);
+        ui.label(
+            "Keys are stored alphabetically. TDAT offsets are relative to the first \
+             byte after the TDAT header. Text uses GTA2's own character table, so \
+             accented EFIGS characters and gang speaker codes are decoded explicitly.",
+        );
+        ui.label("This viewer is read-only: it never writes to the .gxt file.");
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let dropped = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .find_map(|file| file.path.clone())
+        });
+        if let Some(path) = dropped {
+            self.load_path(path);
+        }
+
+        self.toolbar(ctx);
+
+        match self.tab {
+            Tab::Entries => self.entries_tab(ctx),
+            Tab::Overview => {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.overview(ui));
+                });
+            }
+        }
+    }
+}
+
+const SPEAKER_COLOUR: Color32 = Color32::from_rgb(245, 190, 95);
+
+fn empty_state(ui: &mut egui::Ui) {
+    ui.heading("No file loaded");
+    ui.add_space(8.0);
+    ui.label("Open a .gxt file with the field above, or drag one onto this window.");
+    ui.add_space(8.0);
+    ui.monospace("cargo run --release -- \"/path/to/GTA2/data/e.gxt\"");
+}
+
+fn is_numeric_key(key: &str) -> bool {
+    !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn entry_row_job(
+    entry: &GxtEntry,
+    text_colour: Color32,
+    weak_colour: Color32,
+    speaker_colour: Color32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+
+    job.append(
+        &entry.key,
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::monospace(13.0),
+            color: text_colour,
+            ..Default::default()
+        },
+    );
+
+    if let Some(speaker) = entry.speaker {
+        job.append(
+            "  ",
+            0.0,
+            egui::TextFormat {
+                font_id: FontId::proportional(12.0),
+                color: weak_colour,
+                ..Default::default()
+            },
+        );
+        job.append(
+            speaker.name().unwrap_or("speaker"),
+            0.0,
+            egui::TextFormat {
+                font_id: FontId::proportional(12.0),
+                color: speaker_colour,
+                ..Default::default()
+            },
+        );
+    }
+
+    job.append(
+        "\n",
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::proportional(12.0),
+            color: weak_colour,
+            ..Default::default()
+        },
+    );
+
+    let preview = entry.preview(64);
+    let preview = if preview.is_empty() {
+        "(empty)"
+    } else {
+        preview.as_str()
+    };
+    job.append(
+        preview,
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::proportional(12.0),
+            color: weak_colour,
+            ..Default::default()
+        },
+    );
+
+    job
+}
+
+fn text_job(
+    text: &str,
+    show_markers: bool,
+    max_width: f32,
+    text_colour: Color32,
+    highlight_colour: Color32,
+    credits: bool,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = max_width;
+
+    if show_markers {
+        job.append(
+            text,
+            0.0,
+            egui::TextFormat {
+                font_id: FontId::monospace(15.0),
+                color: text_colour,
+                ..Default::default()
+            },
+        );
+        return job;
+    }
+
+    if credits {
+        append_credits(&mut job, text, text_colour);
+        return job;
+    }
+
+    for run in styled_runs(text) {
+        let colour = if run.highlight {
+            highlight_colour
+        } else {
+            text_colour
+        };
+        let mut format = egui::TextFormat {
+            font_id: FontId::proportional(17.0),
+            color: colour,
+            ..Default::default()
+        };
+        if run.underline {
+            format.underline = Stroke::new(1.0_f32, colour);
+        }
+        job.append(&run.text, 0.0, format);
+    }
+
+    job
+}
+
+fn is_credits_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("credits")
+}
+
+/// Append the credits screen's colour-coded runs.
+///
+/// Unlike mission text, the credits string uses `#` followed by a colour
+/// letter (`W`, `B`, `C` or `G`) and `*` as a line break.
+fn append_credits(job: &mut egui::text::LayoutJob, text: &str, text_colour: Color32) {
+    let mut colour = text_colour;
+    let mut run = String::new();
+    let mut chars = text.chars();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '#' => {
+                flush_credits_run(job, &mut run, colour);
+                if let Some(code) = chars.next() {
+                    colour = credit_colour(code).unwrap_or(text_colour);
+                }
+            }
+            '*' => {
+                flush_credits_run(job, &mut run, colour);
+                job.append(
+                    "\n",
+                    0.0,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(15.0),
+                        color: colour,
+                        ..Default::default()
+                    },
+                );
+            }
+            _ => run.push(ch),
+        }
+    }
+
+    flush_credits_run(job, &mut run, colour);
+}
+
+fn flush_credits_run(job: &mut egui::text::LayoutJob, run: &mut String, colour: Color32) {
+    if run.is_empty() {
+        return;
+    }
+    job.append(
+        &std::mem::take(run),
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::proportional(15.0),
+            color: colour,
+            ..Default::default()
+        },
+    );
+}
+
+fn credit_colour(code: char) -> Option<Color32> {
+    match code.to_ascii_uppercase() {
+        'W' => Some(Color32::from_rgb(235, 235, 235)),
+        'B' => Some(Color32::from_rgb(120, 190, 255)),
+        'C' => Some(Color32::from_rgb(120, 225, 230)),
+        'G' => Some(Color32::from_rgb(140, 220, 130)),
+        _ => None,
+    }
+}
+
+fn format_bytes(bytes: usize) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    let bytes = bytes as f64;
+    if bytes >= MIB {
+        format!("{:.1} MiB", bytes / MIB)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes / KIB)
+    } else {
+        format!("{} B", bytes as usize)
+    }
+}
+
+fn config_file() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("GXT_VIEWER_CONFIG") {
+        return Some(PathBuf::from(path));
+    }
+
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Library/Application Support"));
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("APPDATA").map(PathBuf::from);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
+
+    base.map(|base| base.join("gxt-viewer").join("last-file"))
+}
+
+fn restore_last_path() -> Option<PathBuf> {
+    let saved = std::fs::read_to_string(config_file()?).ok()?;
+    let path = PathBuf::from(saved.trim());
+    path.is_file().then_some(path)
+}
+
+fn remember_last_path(path: &Path) {
+    let Some(config) = config_file() else {
+        return;
+    };
+    if let Some(parent) = config.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(config, path.to_string_lossy().as_bytes());
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+
+    fn write_u16(out: &mut Vec<u8>, value: u16) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn write_u32(out: &mut Vec<u8>, value: u32) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn build_gxt(language: u8, entries: &[(&str, &[u16])]) -> Vec<u8> {
+        let mut tdat = Vec::new();
+        let mut records = Vec::new();
+
+        for (key, text) in entries {
+            let offset = tdat.len() as u32;
+            for unit in *text {
+                write_u16(&mut tdat, *unit);
+            }
+            write_u16(&mut tdat, 0);
+
+            let mut record = Vec::new();
+            write_u32(&mut record, offset);
+            let mut raw_key = [0u8; 8];
+            let key_bytes = key.as_bytes();
+            raw_key[..key_bytes.len()].copy_from_slice(key_bytes);
+            record.extend_from_slice(&raw_key);
+            records.extend_from_slice(&record);
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GBL");
+        out.push(language);
+        write_u16(&mut out, 100);
+        out.extend_from_slice(b"TKEY");
+        write_u32(&mut out, records.len() as u32);
+        out.extend_from_slice(&records);
+        out.extend_from_slice(b"TDAT");
+        write_u32(&mut out, tdat.len() as u32);
+        out.extend_from_slice(&tdat);
+        out
+    }
+
+    fn synthetic_gxt() -> Vec<u8> {
+        build_gxt(
+            b'E',
+            &[
+                ("1001", &[0x2179, 0x0048, 0x0065, 0x006C, 0x006C, 0x006F]),
+                ("credits", &[0x0041, 0x0020, 0x0023, 0x0042, 0x0023, 0x0021]),
+                ("menu", &[0x0026, 0x004A, 0x006F, 0x0069, 0x006E]),
+                ("empty", &[]),
+            ],
+        )
+    }
+
+    #[test]
+    fn embeds_a_valid_app_icon() {
+        let icon = eframe::icon_data::from_png_bytes(include_bytes!("icon.png")).unwrap();
+        assert!(icon.width > 0 && icon.height > 0);
+        assert_eq!(
+            icon.rgba.len(),
+            icon.width as usize * icon.height as usize * 4
+        );
+    }
+
+    #[test]
+    fn remembers_and_restores_the_last_file() {
+        let directory =
+            std::env::temp_dir().join(format!("gxt-viewer-test-{}", std::process::id()));
+        let config = directory.join("last-file");
+        let gxt_path = directory.join("example.gxt");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(&gxt_path, synthetic_gxt()).unwrap();
+        std::env::set_var("GXT_VIEWER_CONFIG", &config);
+
+        remember_last_path(&gxt_path);
+        assert_eq!(restore_last_path(), Some(gxt_path.clone()));
+
+        let app = App::new_inner(None, true);
+        assert_eq!(app.loaded_path, Some(gxt_path));
+        assert!(app.gxt.is_some());
+        assert_eq!(app.filtered.len(), 4);
+
+        std::env::remove_var("GXT_VIEWER_CONFIG");
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn filters_entries_by_kind_and_query() {
+        let data = synthetic_gxt();
+        let gxt = GxtFile::parse(&data).unwrap();
+        let mut app = App::new_inner(None, false);
+        app.file_size = data.len();
+        app.gxt = Some(gxt);
+        app.recompute_filter();
+        assert_eq!(app.filtered.len(), 4);
+
+        app.filter = EntryFilter::Dialogue;
+        app.recompute_filter();
+        assert_eq!(app.filtered.len(), 1);
+        assert_eq!(app.selected, 0);
+        app.ensure_selection();
+        assert_eq!(app.selected, 0);
+
+        app.filter = EntryFilter::Numeric;
+        app.recompute_filter();
+        assert_eq!(app.filtered.len(), 1);
+
+        app.filter = EntryFilter::Named;
+        app.recompute_filter();
+        assert_eq!(app.filtered.len(), 3);
+
+        app.filter = EntryFilter::All;
+        app.query = "hello".to_string();
+        app.recompute_filter();
+        assert_eq!(app.filtered.len(), 1);
+        app.ensure_selection();
+        assert_eq!(app.selected, 0);
+
+        app.query = "join".to_string();
+        app.recompute_filter();
+        assert_eq!(app.filtered.len(), 1);
+        assert_eq!(app.filtered[0], 2);
+    }
+
+    #[test]
+    fn every_tab_renders_without_panicking() {
+        let data = synthetic_gxt();
+        let gxt = GxtFile::parse(&data).unwrap();
+
+        let mut app = App::new_inner(None, false);
+        app.file_size = data.len();
+        app.gxt = Some(gxt);
+        app.recompute_filter();
+        app.ensure_selection();
+
+        let ctx = egui::Context::default();
+        for tab in [Tab::Entries, Tab::Overview] {
+            app.tab = tab;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| match tab {
+                Tab::Entries => app.entries_tab(ctx),
+                Tab::Overview => {
+                    egui::CentralPanel::default().show(ctx, |ui| app.overview(ui));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn renders_many_entries_and_credits_without_panicking() {
+        let mut keys: Vec<String> = (0..3000).map(|index| format!("{index:04}")).collect();
+        keys.push("credits".to_string());
+        let texts: Vec<Vec<u16>> = keys
+            .iter()
+            .map(|key| {
+                if key == "credits" {
+                    "#WA*#BROCKSTAR*#CPRODUCTION*".encode_utf16().collect()
+                } else {
+                    "Sample text".encode_utf16().collect()
+                }
+            })
+            .collect();
+        let pairs: Vec<(&str, &[u16])> = keys
+            .iter()
+            .zip(texts.iter())
+            .map(|(key, text)| (key.as_str(), text.as_slice()))
+            .collect();
+        let data = build_gxt(b'E', &pairs);
+        let gxt = GxtFile::parse(&data).unwrap();
+        assert_eq!(gxt.entries.len(), 3001);
+
+        let mut app = App::new_inner(None, false);
+        app.file_size = data.len();
+        app.gxt = Some(gxt);
+        app.recompute_filter();
+        app.selected = 3000;
+        assert_eq!(app.filtered.len(), 3001);
+
+        let ctx = egui::Context::default();
+        app.tab = Tab::Entries;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.entries_tab(ctx));
+        assert_eq!(app.selected, 3000);
+    }
+
+    #[test]
+    fn credits_use_colour_codes() {
+        assert_eq!(credit_colour('W'), Some(Color32::from_rgb(235, 235, 235)));
+        assert_eq!(credit_colour('B'), Some(Color32::from_rgb(120, 190, 255)));
+        assert_eq!(credit_colour('?'), None);
+
+        let mut job = egui::text::LayoutJob::default();
+        append_credits(&mut job, "#WA*#BGTA2*", Color32::WHITE);
+        assert_eq!(job.text, "A\nGTA2\n");
+        assert!(job
+            .sections
+            .iter()
+            .any(|section| section.format.color == Color32::from_rgb(120, 190, 255)));
+    }
+
+    #[test]
+    fn formats_file_sizes() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(999), "999 B");
+        assert_eq!(format_bytes(1024), "1.0 KiB");
+        assert_eq!(format_bytes(1024 * 1024), "1.0 MiB");
+    }
+}

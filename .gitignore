@@ -1,0 +1,28 @@
+# Build output
+/target/
+
+# macOS
+.DS_Store
+
+# Local GTA2 data. This repository must never contain game assets.
+/data/
+*.gxt
+*.GXT
+*.sty
+*.STY
+*.gmp
+*.GMP
+*.scr
+*.SCR
+*.sdt
+*.SDT
+*.raw
+*.RAW
+*.wav
+*.WAV
+*.bik
+*.BIK
+
+# Local editor/IDE state
+.idea/
+.vscode/

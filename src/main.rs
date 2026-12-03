@@ -338,13 +338,7 @@ impl App {
                             visuals.weak_text_color(),
                             visuals.warn_fg_color,
                         );
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), ROW_HEIGHT - 4.0],
-                                egui::SelectableLabel::new(selected == index, job),
-                            )
-                            .clicked()
-                        {
+                        if entry_row(ui, selected == index, job).clicked() {
                             clicked = Some(index);
                         }
                     }
@@ -649,6 +643,42 @@ fn empty_state(ui: &mut egui::Ui) {
 
 fn is_numeric_key(key: &str) -> bool {
     !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// A full-width, left-aligned selectable row.
+///
+/// `Ui::add_sized` puts its child in a centred-and-justified layout, which makes
+/// `SelectableLabel` centre each row's text and gives entries of different
+/// lengths different indentation. Painting the row ourselves keeps every key
+/// flush with the left edge and makes the whole row clickable.
+fn entry_row(ui: &mut egui::Ui, selected: bool, job: egui::text::LayoutJob) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), ROW_HEIGHT),
+        egui::Sense::click(),
+    );
+
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact_selectable(&response, selected);
+        if selected || response.hovered() || response.highlighted() || response.has_focus() {
+            ui.painter().rect(
+                rect.expand(visuals.expansion),
+                visuals.corner_radius,
+                visuals.weak_bg_fill,
+                visuals.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let padding = ui.spacing().button_padding;
+        let galley = ui.painter().layout_job(job);
+        let inner = rect.shrink2(padding);
+        let text_pos = egui::pos2(inner.left(), inner.center().y - galley.size().y / 2.0);
+        ui.painter()
+            .with_clip_rect(rect.intersect(ui.clip_rect()))
+            .galley(text_pos, galley, visuals.text_color());
+    }
+
+    response
 }
 
 fn entry_row_job(
@@ -1065,6 +1095,65 @@ mod ui_tests {
         app.tab = Tab::Entries;
         let _ = ctx.run(egui::RawInput::default(), |ctx| app.entries_tab(ctx));
         assert_eq!(app.selected, 3000);
+    }
+
+    #[test]
+    fn entry_rows_are_left_aligned_regardless_of_key_length() {
+        let keys = ["A", "LONGKEY"];
+        let texts: Vec<Vec<u16>> = keys
+            .iter()
+            .map(|_| "Text".encode_utf16().collect())
+            .collect();
+        let pairs: Vec<(&str, &[u16])> = keys
+            .iter()
+            .zip(texts.iter())
+            .map(|(key, text)| (*key, text.as_slice()))
+            .collect();
+        let data = build_gxt(b'E', &pairs);
+        let gxt = GxtFile::parse(&data).unwrap();
+
+        let mut app = App::new_inner(None, false);
+        app.file_size = data.len();
+        app.gxt = Some(gxt);
+        app.recompute_filter();
+
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run(raw, |ctx| app.entries_tab(ctx));
+
+        let mut shapes = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_positions(&clipped.shape, &mut shapes);
+        }
+
+        let row_x = |key: &str| {
+            shapes
+                .iter()
+                .find(|(text, _)| text.starts_with(&format!("{key}\n")))
+                .map(|(_, x)| *x)
+        };
+
+        let short = row_x("A").expect("short row was painted");
+        let long = row_x("LONGKEY").expect("long row was painted");
+        assert_eq!(short, long, "every row must start at the same x position");
+    }
+
+    fn collect_text_positions(shape: &egui::Shape, out: &mut Vec<(String, f32)>) {
+        match shape {
+            egui::Shape::Text(text) => out.push((text.galley.text().to_string(), text.pos.x)),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text_positions(shape, out);
+                }
+            }
+            _ => {}
+        }
     }
 
     #[test]

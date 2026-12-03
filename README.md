@@ -1,5 +1,7 @@
 # GTA2 GXT Viewer
 
+[![ci](https://github.com/leseman/gta2-gxt-viewer/actions/workflows/ci.yml/badge.svg)](https://github.com/leseman/gta2-gxt-viewer/actions/workflows/ci.yml)
+
 A small, standalone, read-only viewer for GTA2 `.gxt` game text files. It lists
 every key in a file, decodes the text with GTA2's own character table, and shows
 dialogue speaker codes and formatting markers without modifying the file.
@@ -47,7 +49,12 @@ The project is being developed and tested on macOS.
 
 ## Build and run
 
-From this directory:
+```sh
+git clone https://github.com/leseman/gta2-gxt-viewer.git
+cd gta2-gxt-viewer
+```
+
+Then:
 
 ```sh
 cargo run --release -- "/path/to/GTA2/data/e.gxt"

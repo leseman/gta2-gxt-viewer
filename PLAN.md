@@ -129,9 +129,9 @@ https://github.com/leseman/gta2-gxt-viewer
 
 - [x] GitHub CLI authenticated as `leseman`
 - [x] Git author identity configured from the GitHub account
-- [ ] Initial scaffold committed and pushed
-- [ ] `git ls-files` contains no game assets or binaries
-- [ ] README explains that the user must supply their own `.gxt` file
-- [ ] CI passes on a clean clone (fmt, check, clippy, tests)
-- [ ] inspect the repository in the browser
-- [ ] optionally make the repository public after the audit
+- [x] Initial scaffold committed and pushed
+- [x] `git ls-files` contains no game assets or binaries
+- [x] README explains that the user must supply their own `.gxt` file
+- [x] CI passes on a clean clone (fmt, check, clippy, tests)
+- [x] inspect the repository in the browser
+- [x] optionally make the repository public after the audit

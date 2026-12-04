@@ -179,6 +179,7 @@ mod tests {
             entries: vec![
                 GxtEntry {
                     key: "1001".to_string(),
+                    raw_key: *b"1001\0\0\0\0",
                     offset: 0,
                     raw_units: vec![0x0048, 0x0069],
                     speaker: Some(GxtSpeaker::new(0x2179)),
@@ -186,6 +187,7 @@ mod tests {
                 },
                 GxtEntry {
                     key: "menu".to_string(),
+                    raw_key: *b"menu\0\0\0\0",
                     offset: 4,
                     raw_units: vec![0x0026, 0x004A],
                     speaker: None,

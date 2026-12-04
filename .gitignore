@@ -1,6 +1,9 @@
 # Build output
 /target/
 
+# Local backups made before editing a game file
+/backups/
+
 # macOS
 .DS_Store
 

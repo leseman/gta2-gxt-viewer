@@ -1,8 +1,9 @@
-//! A small, standalone viewer for GTA2 GXT text files.
+//! A small, standalone viewer and optional editor for GTA2 GXT text files.
 //!
 //! The viewer loads a file chosen by the user, lists its keys and decoded
-//! strings, and shows GTA2's colour and accelerator markers without changing
-//! the file. It never contains or downloads game data.
+//! strings, and shows GTA2's colour and accelerator markers. Editing is locked
+//! by default; saving only happens after the user unlocks editing and confirms
+//! a backup. It never contains or downloads game data.
 
 mod export;
 mod gxt;
@@ -10,7 +11,9 @@ mod gxt;
 use eframe::egui::{self, Color32, FontId, RichText, Stroke};
 use export::ExportFormat;
 use gxt::{styled_runs, GxtEntry, GxtFile};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const ROW_HEIGHT: f32 = 46.0;
 
@@ -75,6 +78,13 @@ struct App {
     filtered: Vec<usize>,
     selected: usize,
     show_markers: bool,
+    locked: bool,
+    original_gxt: Option<GxtFile>,
+    dirty_entries: BTreeSet<usize>,
+    show_unlock_warning: bool,
+    unlock_error: Option<String>,
+    show_revert_warning: bool,
+    pending_load: Option<PathBuf>,
 }
 
 impl App {
@@ -96,6 +106,13 @@ impl App {
             filtered: Vec::new(),
             selected: 0,
             show_markers: false,
+            locked: true,
+            original_gxt: None,
+            dirty_entries: BTreeSet::new(),
+            show_unlock_warning: false,
+            unlock_error: None,
+            show_revert_warning: false,
+            pending_load: None,
         };
 
         let restored = restore_last.then(restore_last_path).flatten();
@@ -112,6 +129,7 @@ impl App {
     fn load_path(&mut self, path: PathBuf) {
         let display_path = path.display().to_string();
         self.path_field = display_path.clone();
+        self.reset_editing_state();
 
         let data = match std::fs::read(&path) {
             Ok(data) => data,
@@ -130,10 +148,11 @@ impl App {
         match GxtFile::parse(&data) {
             Ok(gxt) => {
                 self.notice = Some(format!(
-                    "Loaded {} entries ({} dialogue).",
+                    "Loaded {} entries ({} dialogue). Editing is locked.",
                     gxt.entries.len(),
                     gxt.dialogue_count()
                 ));
+                self.original_gxt = Some(gxt.clone());
                 self.gxt = Some(gxt);
                 self.error = None;
                 self.selected = 0;
@@ -152,6 +171,136 @@ impl App {
         }
     }
 
+    fn reset_editing_state(&mut self) {
+        self.locked = true;
+        self.original_gxt = None;
+        self.dirty_entries.clear();
+        self.show_unlock_warning = false;
+        self.unlock_error = None;
+        self.show_revert_warning = false;
+        self.pending_load = None;
+    }
+
+    fn request_load_path(&mut self, path: PathBuf) {
+        if self.dirty_entries.is_empty() {
+            self.load_path(path);
+        } else {
+            self.pending_load = Some(path);
+        }
+    }
+
+    fn has_unsaved_changes(&self) -> bool {
+        !self.dirty_entries.is_empty()
+    }
+
+    fn set_entry_text(&mut self, index: usize, text: String) {
+        let changed_from_original = self
+            .original_gxt
+            .as_ref()
+            .and_then(|original| original.entries.get(index))
+            .map(|original| original.text != text)
+            .unwrap_or(true);
+
+        if let Some(entry) = self.gxt.as_mut().and_then(|gxt| gxt.entries.get_mut(index)) {
+            entry.text = text;
+        }
+
+        if changed_from_original {
+            self.dirty_entries.insert(index);
+        } else {
+            self.dirty_entries.remove(&index);
+        }
+    }
+
+    fn save_changes(&mut self) {
+        let Some(path) = self.loaded_path.clone() else {
+            self.error = Some("Load a .gxt file before saving.".to_string());
+            return;
+        };
+        if self.locked {
+            self.error = Some("Unlock editing before saving changes.".to_string());
+            return;
+        }
+        if self.dirty_entries.is_empty() {
+            self.notice = Some("There are no changes to save.".to_string());
+            return;
+        }
+
+        let Some(gxt) = self.gxt.as_ref() else {
+            self.error = Some("Load a .gxt file before saving.".to_string());
+            return;
+        };
+
+        let bytes = match gxt.to_bytes(&self.dirty_entries) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.error = Some(format!("Could not encode the edited text: {error}"));
+                self.notice = None;
+                return;
+            }
+        };
+
+        let reparsed = match GxtFile::parse(&bytes) {
+            Ok(gxt) => gxt,
+            Err(error) => {
+                self.error = Some(format!("Could not validate the edited file: {error}"));
+                self.notice = None;
+                return;
+            }
+        };
+
+        match write_atomic(&path, &bytes) {
+            Ok(()) => {
+                let changed = self.dirty_entries.len();
+                self.file_size = bytes.len();
+                self.original_gxt = Some(reparsed.clone());
+                self.gxt = Some(reparsed);
+                self.dirty_entries.clear();
+                self.error = None;
+                self.notice = Some(format!(
+                    "Saved {changed} changed {} to {}.",
+                    if changed == 1 { "entry" } else { "entries" },
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string())
+                ));
+                self.recompute_filter();
+                self.ensure_selection();
+            }
+            Err(error) => {
+                self.error = Some(format!("Could not save {}: {error}", path.display()));
+                self.notice = None;
+            }
+        }
+    }
+
+    fn revert_changes(&mut self) {
+        let Some(original) = self.original_gxt.as_ref() else {
+            return;
+        };
+        let Some(gxt) = self.gxt.as_mut() else {
+            return;
+        };
+
+        for index in &self.dirty_entries {
+            if let (Some(entry), Some(original_entry)) =
+                (gxt.entries.get_mut(*index), original.entries.get(*index))
+            {
+                entry.text = original_entry.text.clone();
+            }
+        }
+
+        let count = self.dirty_entries.len();
+        self.dirty_entries.clear();
+        self.notice = Some(format!(
+            "Discarded {count} unsaved {}.",
+            if count == 1 { "edit" } else { "edits" }
+        ));
+        self.error = None;
+        self.recompute_filter();
+        self.ensure_selection();
+    }
+
     fn browse_for_file(&mut self) {
         let mut dialog = rfd::FileDialog::new()
             .set_title("Open a GTA2 GXT file")
@@ -161,7 +310,195 @@ impl App {
             dialog = dialog.set_directory(parent);
         }
         if let Some(path) = dialog.pick_file() {
+            self.request_load_path(path);
+        }
+    }
+
+    fn unlock_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_unlock_warning {
+            return;
+        }
+
+        #[derive(Clone, Copy)]
+        enum Action {
+            Backup,
+            Unlock,
+        }
+
+        let source = self.loaded_path.clone();
+        let backup_directory = backup_dir();
+        let mut action = None;
+        let mut cancel = false;
+
+        let response = egui::Modal::new(egui::Id::new("unlock-editing")).show(ctx, |ui| {
+            ui.set_max_width(560.0);
+            ui.heading("Unlock editing?");
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Editing writes directly to the loaded .gxt file. Mistakes can make \
+                     the file unreadable or stop the game from loading it.",
+                )
+                .strong(),
+            );
+            if let Some(path) = &source {
+                ui.add_space(4.0);
+                ui.monospace(path.display().to_string());
+            }
+            ui.add_space(8.0);
+            ui.label(
+                "Backing up first is strongly recommended. The source file is not changed \
+                 until you press Save.",
+            );
+            ui.label(format!(
+                "Backups are stored in: {}",
+                backup_directory.display()
+            ));
+
+            if let Some(error) = &self.unlock_error {
+                ui.add_space(6.0);
+                ui.colored_label(Color32::from_rgb(235, 110, 110), error);
+            }
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Back up and unlock").clicked() {
+                    action = Some(Action::Backup);
+                }
+                if ui.button("Unlock without backup").clicked() {
+                    action = Some(Action::Unlock);
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+        if action.is_none() && response.should_close() {
+            cancel = true;
+        }
+
+        match action {
+            Some(Action::Backup) => {
+                let Some(path) = source else {
+                    self.unlock_error = Some("No loaded file is available to back up.".to_string());
+                    return;
+                };
+                match backup_file(&path) {
+                    Ok(backup) => {
+                        self.locked = false;
+                        self.show_unlock_warning = false;
+                        self.unlock_error = None;
+                        self.error = None;
+                        self.notice = Some(format!(
+                            "Backed up {} to {}. Editing unlocked.",
+                            path.file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string()),
+                            backup.display()
+                        ));
+                    }
+                    Err(error) => {
+                        self.unlock_error = Some(error);
+                    }
+                }
+            }
+            Some(Action::Unlock) => {
+                self.locked = false;
+                self.show_unlock_warning = false;
+                self.unlock_error = None;
+                self.notice = Some("Editing unlocked without a backup.".to_string());
+                self.error = None;
+            }
+            None if cancel => {
+                self.show_unlock_warning = false;
+                self.unlock_error = None;
+            }
+            None => {}
+        }
+    }
+
+    fn revert_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_revert_warning {
+            return;
+        }
+
+        let count = self.dirty_entries.len();
+        let mut discard = false;
+        let mut cancel = false;
+        let response = egui::Modal::new(egui::Id::new("revert-editing")).show(ctx, |ui| {
+            ui.set_max_width(430.0);
+            ui.heading("Discard unsaved changes?");
+            ui.add_space(6.0);
+            ui.label(format!(
+                "This will restore the original text for {count} changed {}.",
+                if count == 1 { "entry" } else { "entries" }
+            ));
+            ui.label("The .gxt file itself has not been written, so this cannot be undone.");
+            ui.add_space(10.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Discard changes").clicked() {
+                    discard = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+        if !discard && response.should_close() {
+            cancel = true;
+        }
+
+        if discard {
+            self.show_revert_warning = false;
+            self.revert_changes();
+        } else if cancel {
+            self.show_revert_warning = false;
+        }
+    }
+
+    fn pending_load_modal(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.pending_load.clone() else {
+            return;
+        };
+
+        let count = self.dirty_entries.len();
+        let mut discard = false;
+        let mut cancel = false;
+        let response = egui::Modal::new(egui::Id::new("pending-load")).show(ctx, |ui| {
+            ui.set_max_width(470.0);
+            ui.heading("Unsaved changes");
+            ui.add_space(6.0);
+            ui.label(format!(
+                "Opening another file will discard {count} unsaved {}.",
+                if count == 1 { "edit" } else { "edits" }
+            ));
+            ui.monospace(path.display().to_string());
+            ui.add_space(10.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Discard and open").clicked() {
+                    discard = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+        if !discard && response.should_close() {
+            cancel = true;
+        }
+
+        if discard {
+            self.pending_load = None;
+            self.dirty_entries.clear();
             self.load_path(path);
+        } else if cancel {
+            self.pending_load = None;
         }
     }
 
@@ -256,6 +593,10 @@ impl App {
         let mut load_requested = false;
         let mut browse_requested = false;
         let mut export_requested = None;
+        let mut save_requested = false;
+        let mut revert_requested = false;
+        let mut unlock_requested = false;
+        let mut lock_requested = false;
 
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.add_space(5.0);
@@ -289,6 +630,50 @@ impl App {
                     }
                 });
 
+                ui.separator();
+                if self.locked {
+                    ui.label(RichText::new("🔒 Editing locked").weak());
+                    if ui.button("Unlock editing…").clicked() {
+                        unlock_requested = true;
+                    }
+                } else {
+                    ui.label(RichText::new("🔓 Editing").color(Color32::from_rgb(235, 190, 100)));
+                    let lock = ui.add_enabled(
+                        self.dirty_entries.is_empty(),
+                        egui::Button::new("Lock editing"),
+                    );
+                    if lock.clicked() {
+                        lock_requested = true;
+                    }
+                    if !self.dirty_entries.is_empty() {
+                        lock.on_disabled_hover_text("Save or revert your changes first.");
+                    }
+                }
+
+                if ui
+                    .add_enabled(
+                        !self.locked && self.has_unsaved_changes(),
+                        egui::Button::new("Save"),
+                    )
+                    .clicked()
+                {
+                    save_requested = true;
+                }
+                if ui
+                    .add_enabled(
+                        !self.locked && self.has_unsaved_changes(),
+                        egui::Button::new("Revert…"),
+                    )
+                    .clicked()
+                {
+                    revert_requested = true;
+                }
+                if self.has_unsaved_changes() {
+                    ui.label(
+                        RichText::new("● Unsaved changes").color(Color32::from_rgb(235, 190, 100)),
+                    );
+                }
+
                 if let Some(path) = &self.loaded_path {
                     ui.separator();
                     ui.label(format!(
@@ -314,6 +699,20 @@ impl App {
             ui.add_space(3.0);
         });
 
+        if unlock_requested {
+            self.show_unlock_warning = true;
+            self.unlock_error = None;
+        }
+        if lock_requested {
+            self.locked = true;
+        }
+        if save_requested {
+            self.save_changes();
+        }
+        if revert_requested {
+            self.show_revert_warning = true;
+        }
+
         if let Some(format) = export_requested {
             self.export_file(format);
         } else if browse_requested {
@@ -323,7 +722,7 @@ impl App {
             if path.is_empty() {
                 self.error = Some("Enter the path to a .gxt file.".to_string());
             } else {
-                self.load_path(PathBuf::from(path));
+                self.request_load_path(PathBuf::from(path));
             }
         }
     }
@@ -384,6 +783,7 @@ impl App {
         {
             let entries = &self.gxt.as_ref().expect("checked above").entries;
             let filtered = &self.filtered;
+            let dirty_entries = &self.dirty_entries;
             let selected = self.selected;
             let visuals = ui.visuals().clone();
 
@@ -398,6 +798,7 @@ impl App {
                             visuals.text_color(),
                             visuals.weak_text_color(),
                             visuals.warn_fg_color,
+                            dirty_entries.contains(&index),
                         );
                         if entry_row(ui, selected == index, job).clicked() {
                             clicked = Some(index);
@@ -457,7 +858,7 @@ impl App {
             self.selected = index;
         }
 
-        let Some(entry) = self
+        let Some(mut entry) = self
             .gxt
             .as_ref()
             .and_then(|gxt| gxt.entries.get(self.selected))
@@ -531,6 +932,48 @@ impl App {
                 ui.add(egui::Label::new(job).selectable(true).wrap());
             }
         });
+
+        ui.add_space(8.0);
+        if self.locked {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("🔒 Editing is locked.").weak());
+                if ui.button("Unlock editing…").clicked() {
+                    self.show_unlock_warning = true;
+                    self.unlock_error = None;
+                }
+            });
+        } else {
+            ui.label(RichText::new("Edit text").strong());
+            let response = ui.add(
+                egui::TextEdit::multiline(&mut entry.text)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("GTA2 text; # and & markers are kept as typed"),
+            );
+            if response.changed() {
+                self.set_entry_text(self.selected, entry.text.clone());
+            }
+            if response.lost_focus() {
+                self.recompute_filter();
+                self.ensure_selection();
+            }
+
+            match gxt::encode_text(&entry.text) {
+                Ok(_) => {
+                    ui.label(
+                        RichText::new(
+                            "Formatting markers are stored literally. Newlines are allowed.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                }
+                Err(error) => {
+                    ui.colored_label(Color32::from_rgb(235, 110, 110), error);
+                }
+            }
+        }
 
         ui.add_space(8.0);
         egui::CollapsingHeader::new("Raw code units")
@@ -662,7 +1105,10 @@ impl App {
              byte after the TDAT header. Text uses GTA2's own character table, so \
              accented EFIGS characters and gang speaker codes are decoded explicitly.",
         );
-        ui.label("This viewer is read-only: it never writes to the .gxt file.");
+        ui.label(
+            "Editing is locked by default. Unlocking asks for a backup, and the .gxt \
+             file is only written when you press Save.",
+        );
     }
 }
 
@@ -676,7 +1122,7 @@ impl eframe::App for App {
                 .find_map(|file| file.path.clone())
         });
         if let Some(path) = dropped {
-            self.load_path(path);
+            self.request_load_path(path);
         }
 
         self.toolbar(ctx);
@@ -689,6 +1135,10 @@ impl eframe::App for App {
                 });
             }
         }
+
+        self.unlock_modal(ctx);
+        self.revert_modal(ctx);
+        self.pending_load_modal(ctx);
     }
 }
 
@@ -747,6 +1197,7 @@ fn entry_row_job(
     text_colour: Color32,
     weak_colour: Color32,
     speaker_colour: Color32,
+    modified: bool,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
@@ -760,6 +1211,18 @@ fn entry_row_job(
             ..Default::default()
         },
     );
+
+    if modified {
+        job.append(
+            " ●",
+            0.0,
+            egui::TextFormat {
+                font_id: FontId::proportional(12.0),
+                color: speaker_colour,
+                ..Default::default()
+            },
+        );
+    }
 
     if let Some(speaker) = entry.speaker {
         job.append(
@@ -972,6 +1435,79 @@ fn remember_last_path(path: &Path) {
     let _ = std::fs::write(config, path.to_string_lossy().as_bytes());
 }
 
+fn backup_dir() -> PathBuf {
+    if let Some(directory) = std::env::var_os("GXT_VIEWER_BACKUP_DIR") {
+        return PathBuf::from(directory);
+    }
+
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("backups")
+}
+
+fn backup_file(source: &Path) -> Result<PathBuf, String> {
+    backup_file_to(source, &backup_dir())
+}
+
+fn backup_file_to(source: &Path, directory: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(directory)
+        .map_err(|error| format!("Could not create {}: {error}", directory.display()))?;
+
+    let file_name = source
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "gxt".to_string());
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+
+    let mut destination = directory.join(format!("{file_name}.{stamp}.bak"));
+    let mut counter = 2;
+    while destination.exists() {
+        destination = directory.join(format!("{file_name}.{stamp}-{counter}.bak"));
+        counter += 1;
+    }
+
+    std::fs::copy(source, &destination).map_err(|error| {
+        format!(
+            "Could not back up {} to {}: {error}",
+            source.display(),
+            destination.display()
+        )
+    })?;
+
+    Ok(destination)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "gxt".to_string());
+    let temporary = parent.join(format!(".{file_name}.tmp-{}", std::process::id()));
+
+    if let Err(error) = std::fs::write(&temporary, bytes) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error.to_string());
+    }
+
+    if let Ok(metadata) = std::fs::metadata(path) {
+        let _ = std::fs::set_permissions(&temporary, metadata.permissions());
+    }
+
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error.to_string());
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod ui_tests {
     use super::*;
@@ -1120,6 +1656,10 @@ mod ui_tests {
                 }
             });
         }
+
+        app.locked = false;
+        app.tab = Tab::Entries;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.entries_tab(ctx));
     }
 
     #[test]
@@ -1156,6 +1696,82 @@ mod ui_tests {
         app.tab = Tab::Entries;
         let _ = ctx.run(egui::RawInput::default(), |ctx| app.entries_tab(ctx));
         assert_eq!(app.selected, 3000);
+    }
+
+    #[test]
+    fn editing_marks_changes_and_revert_restores_the_original() {
+        let data = synthetic_gxt();
+        let gxt = GxtFile::parse(&data).unwrap();
+        let original = gxt.clone();
+
+        let mut app = App::new_inner(None, false);
+        app.gxt = Some(gxt);
+        app.original_gxt = Some(original);
+        app.recompute_filter();
+
+        app.set_entry_text(0, "Changed dialogue".to_string());
+        assert!(app.has_unsaved_changes());
+        assert_eq!(
+            app.gxt.as_ref().unwrap().entries[0].text,
+            "Changed dialogue"
+        );
+
+        app.revert_changes();
+        assert!(!app.has_unsaved_changes());
+        assert_eq!(app.gxt.as_ref().unwrap().entries[0].text, "Hello");
+    }
+
+    #[test]
+    fn saving_writes_the_edited_file_to_disk() {
+        let directory =
+            std::env::temp_dir().join(format!("gxt-viewer-save-test-{}", std::process::id()));
+        let path = directory.join("example.gxt");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(&path, synthetic_gxt()).unwrap();
+
+        let gxt = GxtFile::parse(&synthetic_gxt()).unwrap();
+        let mut app = App::new_inner(None, false);
+        app.loaded_path = Some(path.clone());
+        app.file_size = synthetic_gxt().len();
+        app.gxt = Some(gxt.clone());
+        app.original_gxt = Some(gxt);
+        app.locked = false;
+        app.recompute_filter();
+
+        app.set_entry_text(0, "Edited dialogue with a new length".to_string());
+        app.save_changes();
+        assert!(!app.has_unsaved_changes());
+        assert!(app.error.is_none(), "{:?}", app.error);
+
+        let saved = std::fs::read(&path).unwrap();
+        let reparsed = GxtFile::parse(&saved).unwrap();
+        assert_eq!(
+            reparsed.entries[0].text,
+            "Edited dialogue with a new length"
+        );
+        assert_eq!(
+            reparsed.entries[0].speaker,
+            Some(gxt::GxtSpeaker::new(0x2179))
+        );
+        assert_eq!(reparsed.entries[2].text, "&Join");
+
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn backups_are_copied_to_the_backup_folder() {
+        let directory =
+            std::env::temp_dir().join(format!("gxt-viewer-backup-test-{}", std::process::id()));
+        let source = directory.join("e.gxt");
+        let backup_directory = directory.join("backups");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(&source, synthetic_gxt()).unwrap();
+
+        let backup = backup_file_to(&source, &backup_directory).unwrap();
+        assert_eq!(backup.parent(), Some(backup_directory.as_path()));
+        assert_eq!(std::fs::read(&backup).unwrap(), synthetic_gxt());
+
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

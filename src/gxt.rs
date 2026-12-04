@@ -112,6 +112,8 @@ impl GxtSpeaker {
 pub struct GxtEntry {
     /// TKEY key, without the NUL padding.
     pub key: String,
+    /// The original 8-byte TKEY key, preserved exactly for saving.
+    pub raw_key: [u8; 8],
     /// Offset of the text relative to the start of the TDAT string data.
     pub offset: u32,
     /// Every 16-bit code unit in the string, including a leading speaker code.
@@ -176,6 +178,16 @@ impl GxtEntry {
             out.push_str(&format!("{unit:04X}"));
         }
         out
+    }
+
+    /// Encode the entry's current text, keeping its speaker prefix.
+    pub fn encoded_units(&self) -> Result<Vec<u16>, String> {
+        let mut units = Vec::new();
+        if let Some(speaker) = self.speaker {
+            units.push(speaker.code);
+        }
+        units.extend(encode_text(&self.text)?);
+        Ok(units)
     }
 }
 
@@ -251,14 +263,17 @@ impl GxtFile {
         for index in 0..entry_count {
             let record = tkey_start + index * TKEY_ENTRY_SIZE;
             let offset = read_u32(data, record, "text offset")?;
-            let raw_key = &data[record + 4..record + 12];
-            let key = decode_key(raw_key);
+            let raw_key: [u8; 8] = data[record + 4..record + 12]
+                .try_into()
+                .expect("slice length is checked above");
+            let key = decode_key(&raw_key);
 
             let (raw_units, _consumed) = read_string(tdat_data, offset as usize)?;
             let (speaker, text) = decode_units(&raw_units);
 
             entries.push(GxtEntry {
                 key,
+                raw_key,
                 offset,
                 raw_units,
                 speaker,
@@ -291,6 +306,58 @@ impl GxtFile {
             *counts.entry(speaker.label()).or_default() += 1;
         }
         counts.into_iter().collect()
+    }
+
+    /// Serialize the file, re-encoding only the entries in `modified`.
+    ///
+    /// Unmodified entries keep their original code units. That preserves direct
+    /// Unicode values and any other representation the parser cannot recreate
+    /// byte-for-byte. The TDAT block is rebuilt so edited strings can have a
+    /// different length without overlapping their neighbours.
+    pub fn to_bytes(
+        &self,
+        modified: &std::collections::BTreeSet<usize>,
+    ) -> Result<Vec<u8>, String> {
+        let mut tdat = Vec::new();
+        let mut records = Vec::with_capacity(self.entries.len() * TKEY_ENTRY_SIZE);
+
+        for (index, entry) in self.entries.iter().enumerate() {
+            let offset = u32::try_from(tdat.len())
+                .map_err(|_| "The edited file is too large for a GXT text offset.".to_string())?;
+
+            let encoded;
+            let units = if modified.contains(&index) {
+                encoded = entry.encoded_units()?;
+                encoded.as_slice()
+            } else {
+                entry.raw_units.as_slice()
+            };
+
+            for unit in units {
+                tdat.extend_from_slice(&unit.to_le_bytes());
+            }
+            tdat.extend_from_slice(&0u16.to_le_bytes());
+
+            records.extend_from_slice(&offset.to_le_bytes());
+            records.extend_from_slice(&entry.raw_key);
+        }
+
+        let tkey_size = u32::try_from(records.len())
+            .map_err(|_| "The edited file is too large for a TKEY block.".to_string())?;
+        let tdat_size = u32::try_from(tdat.len())
+            .map_err(|_| "The edited file is too large for a TDAT block.".to_string())?;
+
+        let mut out = Vec::with_capacity(6 + 8 + records.len() + 8 + tdat.len());
+        out.extend_from_slice(b"GBL");
+        out.push(self.language.code() as u8);
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(b"TKEY");
+        out.extend_from_slice(&tkey_size.to_le_bytes());
+        out.extend_from_slice(&records);
+        out.extend_from_slice(b"TDAT");
+        out.extend_from_slice(&tdat_size.to_le_bytes());
+        out.extend_from_slice(&tdat);
+        Ok(out)
     }
 }
 
@@ -373,8 +440,8 @@ fn read_string(data: &[u8], offset: usize) -> Result<(Vec<u16>, usize), String> 
         ));
     }
 
-    // A missing terminator is not fatal: show what is there. The file is
-    // read-only, so this cannot damage anything.
+    // A missing terminator is not fatal: show what is there. Parsing does not
+    // modify the input, so this cannot damage anything.
     Ok((units, position - offset))
 }
 
@@ -445,6 +512,53 @@ pub fn decode_unit(code: u16) -> Option<char> {
     };
 
     ch.or(Some(char::REPLACEMENT_CHARACTER))
+}
+
+/// Encode editable text using GTA2's compact character table where possible.
+///
+/// The reverse mapping matters: characters such as `é` must become the single
+/// code `0x9E`, not a direct Unicode value, so the game displays them correctly.
+/// Characters the format cannot represent round-trip are rejected instead of
+/// being silently corrupted.
+pub fn encode_text(text: &str) -> Result<Vec<u16>, String> {
+    let mut units = Vec::with_capacity(text.len());
+
+    for (position, ch) in text.chars().enumerate() {
+        let unit = encode_unit(ch).ok_or_else(|| {
+            format!(
+                "Character {ch:?} at position {} cannot be stored in a GTA2 GXT file.",
+                position + 1
+            )
+        })?;
+        units.push(unit);
+    }
+
+    Ok(units)
+}
+
+fn encode_unit(ch: char) -> Option<u16> {
+    match ch {
+        '\n' => return Some(0x000A),
+        '\r' => return Some(0x000D),
+        // GTA2's table replaces these ASCII codes with special glyphs.
+        '™' => return Some(0x0040),
+        '°' => return Some(0x005F),
+        '❤' => return Some(0x007B),
+        '◯' => return Some(0x007C),
+        _ => {}
+    }
+
+    if let Some(index) = GTA2_EXTENDED.iter().position(|&extended| extended == ch) {
+        return Some(0x0080 + index as u16);
+    }
+
+    if ch.is_ascii() {
+        let code = ch as u16;
+        return (decode_unit(code) == Some(ch)).then_some(code);
+    }
+
+    let code = u16::try_from(ch as u32).ok()?;
+    (decode_unit(code) == Some(ch)).then_some(code)
 }
 
 /// Remove GTA2 text markers for copy/plain-text output.
@@ -771,5 +885,63 @@ mod tests {
             assert_eq!(language.label(), label);
             assert_eq!(language.code(), byte as char);
         }
+    }
+
+    #[test]
+    fn encodes_editable_text_with_the_gta2_table() {
+        let text = "Café ™ [x] ° ❤ ◯\n#highlight# &Join";
+        let units = encode_text(text).expect("all characters are representable");
+        let decoded: String = units.iter().filter_map(|unit| decode_unit(*unit)).collect();
+        assert_eq!(decoded, text);
+        assert!(units.contains(&0x009E), "é should use the compact table");
+
+        assert!(encode_text("@").is_err());
+        assert!(encode_text("_").is_err());
+        assert!(encode_text("{").is_err());
+        assert!(encode_text("A\0B").is_err());
+        assert!(encode_text("😀").is_err());
+    }
+
+    #[test]
+    fn serializing_without_edits_is_byte_identical() {
+        let data = build_gxt(
+            b'E',
+            &[
+                ("1001", &[0x2179, 0x0048, 0x0065, 0x006C, 0x006C, 0x006F]),
+                ("MENU", &[0x0026, 0x004A, 0x006F, 0x0069, 0x006E]),
+            ],
+        );
+        let gxt = GxtFile::parse(&data).unwrap();
+        let rebuilt = gxt.to_bytes(&std::collections::BTreeSet::new()).unwrap();
+        assert_eq!(rebuilt, data);
+    }
+
+    #[test]
+    fn serializing_edited_entries_rebuilds_offsets_and_keeps_speakers() {
+        let data = build_gxt(
+            b'E',
+            &[("1001", &[0x2179, 0x0041]), ("MENU", &[0x00E9, 0x0042])],
+        );
+        let mut gxt = GxtFile::parse(&data).unwrap();
+        gxt.entries[0].text = "A much longer line with an accent: é".to_string();
+
+        let mut modified = std::collections::BTreeSet::new();
+        modified.insert(0);
+        let rebuilt = gxt.to_bytes(&modified).unwrap();
+        let reparsed = GxtFile::parse(&rebuilt).unwrap();
+
+        assert_eq!(
+            reparsed.entries[0].text,
+            "A much longer line with an accent: é"
+        );
+        assert_eq!(reparsed.entries[0].speaker, Some(GxtSpeaker::new(0x2179)));
+        assert_eq!(reparsed.entries[1].text, "éB");
+        assert_eq!(reparsed.entries[1].raw_units, vec![0x00E9, 0x0042]);
+        assert_eq!(reparsed.entries[1].raw_key, *b"MENU\0\0\0\0");
+        assert!(rebuilt.len() > data.len());
+        assert_eq!(
+            reparsed.entries[1].offset,
+            reparsed.entries[0].raw_units.len() as u32 * 2 + 2
+        );
     }
 }

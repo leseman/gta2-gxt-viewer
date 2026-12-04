@@ -8,7 +8,8 @@ their own copy of `e.gxt`, another language file, or a `bob_*.gxt` menu file.
 ## Scope
 
 - Native desktop application built with Rust and `eframe`/`egui`.
-- Read-only GXT parser with no third-party format dependencies.
+- GXT parser with no third-party format dependencies.
+- Locked-by-default editing with a warning, optional backup and explicit save.
 - Entry list with search and filters, detail view, raw code-unit view and a
   file overview.
 - Support for the standard EFIGS language files and the smaller `bob_*` menu
@@ -86,14 +87,18 @@ Formatting markers:
 
 - [ ] Language-file comparison view.
 - [x] Plain-text/CSV export of all entries via a native save dialog.
+- [x] Locked-by-default text editing with an unlock warning.
+- [x] Optional pre-edit backup in the git-ignored `backups/` folder.
+- [x] Save, revert and unsaved-change prompts.
+- [x] GTA2 character-table re-encoding and offset rebuilding for edited text.
 - [ ] README screenshots.
 - [ ] Keyboard navigation in the entry list.
 - [x] GitHub publication: code-only, no game data, no built binaries.
 
 ## Data policy and `.gitignore`
 
-The following are ignored: `/data/`, `*.gxt`, `*.sty`, `*.gmp`, `*.scr`,
-`*.sdt`, `*.raw`, `*.wav`, `*.bik`, plus `/target/` and editor state.
+The following are ignored: `/data/`, `/backups/`, `*.gxt`, `*.sty`, `*.gmp`,
+`*.scr`, `*.sdt`, `*.raw`, `*.wav`, `*.bik`, plus `/target/` and editor state.
 
 Never commit a file from a GTA2 installation. The viewer reads the user's own
 file from an arbitrary path.

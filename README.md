@@ -2,9 +2,11 @@
 
 [![ci](https://github.com/leseman/gta2-gxt-viewer/actions/workflows/ci.yml/badge.svg)](https://github.com/leseman/gta2-gxt-viewer/actions/workflows/ci.yml)
 
-A small, standalone, read-only viewer for GTA2 `.gxt` game text files. It lists
-every key in a file, decodes the text with GTA2's own character table, and shows
-dialogue speaker codes and formatting markers without modifying the file.
+A small, standalone viewer and optional editor for GTA2 `.gxt` game text files.
+It lists every key in a file, decodes the text with GTA2's own character table,
+and shows dialogue speaker codes and formatting markers. Editing is locked by
+default; the file is only written when you explicitly unlock editing and press
+**Save**.
 
 > **No game data is included in this repository.** You must own a copy of GTA2
 > and point the viewer at your own `.gxt` file. The `.gitignore` deliberately
@@ -32,6 +34,10 @@ The MVP can:
 - copy the decoded text or the key to the clipboard;
 - export all entries to plain text (`.txt`) or CSV (`.csv`) via a native save
   dialog;
+- edit individual texts after unlocking editing;
+- warn before unlocking, offer to back up the source file, and only write to
+  the source when you press **Save**;
+- revert unsaved edits or warn before opening another file;
 - show a file overview with language, version, TKEY/TDAT block sizes and a
   per-speaker entry count.
 
@@ -127,6 +133,33 @@ regardless of the current list filter or search query.
 
 Exporting never changes the source `.gxt` file.
 
+## Editing text
+
+Editing is **locked by default**. Choose **Unlock editing…** in the toolbar or
+below the text. A warning explains that a bad edit can make the file unreadable
+and offers these choices:
+
+- **Back up and unlock** — copies the source file into `backups/` in the folder
+  you launched the app from (the project folder when using `./view-gxt`), then
+  unlocks editing;
+- **Unlock without backup** — unlocks editing without making a copy;
+- **Cancel** — keeps editing locked.
+
+`backups/` is git-ignored, so backups are never committed. Set
+`GXT_VIEWER_BACKUP_DIR` to store them somewhere else.
+
+While unlocked, the selected entry has an editable multiline text box. GTA2
+formatting markers (`#`, `&`, and the credits colour codes) are edited as
+literal text, and newlines are allowed. A live check warns if the text contains
+a character that GTA2's character table cannot store.
+
+Press **Save** to write the file. The save is validated first, unmodified
+entries keep their original code units, changed strings are re-encoded with
+GTA2's character table, and the file is replaced through a temporary file so a
+partial write cannot leave a half-written `.gxt`. **Revert…** discards unsaved
+changes. Opening another file while edits are unsaved also asks for
+confirmation.
+
 ## GXT format notes
 
 A GTA2 GXT file is a small dictionary:
@@ -151,16 +184,21 @@ A GTA2 GXT file is a small dictionary:
   codes, and `*` for line breaks. The viewer detects that key and renders the
   colours instead of treating `#` as a toggle.
 
-The parser is intentionally read-only and never writes to the `.gxt` file.
+The parser itself only reads the file. Saving is a separate, explicit step:
+the serializer keeps each unmodified entry's original code units, rebuilds the
+TDAT block so edited strings can change length, and writes fresh offsets for
+every entry. Unmodified keys are preserved byte-for-byte.
 
 ## Data policy
 
 This is a code-only project. Game files are never committed:
 
 - `data/` is ignored.
+- `backups/` is ignored so local pre-edit copies are never committed.
 - GXT, STY, GMP, SCR, SDT/RAW, WAV and BIK files are ignored by extension.
 - Put your own game files anywhere outside this repository.
-- The viewer only reads the file you point it at.
+- The viewer only reads the file you point it at until you unlock editing and
+  press **Save**.
 
 ## Credits
 

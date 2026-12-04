@@ -30,15 +30,16 @@ The MVP can:
   selected entry;
 - show a hex dump of the raw 16-bit code units;
 - copy the decoded text or the key to the clipboard;
+- export all entries to plain text (`.txt`) or CSV (`.csv`) via a native save
+  dialog;
 - show a file overview with language, version, TKEY/TDAT block sizes and a
   per-speaker entry count.
 
 Planned next:
 
 1. Add a side-by-side comparison of two language files.
-2. Add a full-text export (plain text or CSV).
-3. Add screenshots to the README.
-4. Polish keyboard navigation and the overall UI.
+2. Add screenshots to the README.
+3. Polish keyboard navigation and the overall UI.
 
 ## Requirements
 
@@ -101,6 +102,30 @@ directory:
 
 Set `GXT_VIEWER_CONFIG` to a file path to override that location. A command-line
 argument always takes priority over the remembered file.
+
+## Exporting
+
+With a file loaded, choose **Export… → Plain text (.txt)** or **Export…
+→ CSV (.csv)**. A native save dialog opens in the source file's folder with a
+filename based on the source file (for example, `e.txt` or `e.csv`).
+
+The plain-text export has a short comment header plus one tab-separated line
+per entry: `key`, `speaker`, then the decoded text. GTA2 formatting markers
+(`#`, `&` and the credits colour codes) are preserved, and control characters
+such as newlines are escaped as `\n` so every entry stays on one line.
+
+The CSV export has a header row and these columns:
+
+```text
+key,speaker,speaker_code,text,decoded_text,offset,code_units,bytes
+```
+
+`text` keeps the GTA2 formatting markers; `decoded_text` is the readable form
+with markers removed. Fields containing commas, quotes or newlines are quoted
+as standard CSV. Both exports are UTF-8 and contain every entry in the file,
+regardless of the current list filter or search query.
+
+Exporting never changes the source `.gxt` file.
 
 ## GXT format notes
 

@@ -4,9 +4,11 @@
 //! strings, and shows GTA2's colour and accelerator markers without changing
 //! the file. It never contains or downloads game data.
 
+mod export;
 mod gxt;
 
 use eframe::egui::{self, Color32, FontId, RichText, Stroke};
+use export::ExportFormat;
 use gxt::{styled_runs, GxtEntry, GxtFile};
 use std::path::{Path, PathBuf};
 
@@ -163,6 +165,53 @@ impl App {
         }
     }
 
+    fn export_file(&mut self, format: ExportFormat) {
+        let Some(gxt) = self.gxt.clone() else {
+            self.error = Some("Load a .gxt file before exporting.".to_string());
+            return;
+        };
+
+        let file_stem = self
+            .loaded_path
+            .as_deref()
+            .and_then(|path| path.file_stem())
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("gxt-export");
+
+        let default_name = format!("{file_stem}.{}", format.extension());
+
+        let mut dialog = rfd::FileDialog::new()
+            .set_title(match format {
+                ExportFormat::Text => "Export as plain text",
+                ExportFormat::Csv => "Export as CSV",
+            })
+            .add_filter(format.filter_name(), &[format.extension()])
+            .set_file_name(default_name);
+        if let Some(parent) = self.loaded_path.as_ref().and_then(|path| path.parent()) {
+            dialog = dialog.set_directory(parent);
+        }
+
+        if let Some(path) = dialog.save_file() {
+            let content = export::export(&gxt, self.loaded_path.as_deref(), format);
+            match std::fs::write(&path, content) {
+                Ok(()) => {
+                    self.notice = Some(format!(
+                        "Exported {} entries to {}.",
+                        gxt.entries.len(),
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string())
+                    ));
+                    self.error = None;
+                }
+                Err(error) => {
+                    self.error = Some(format!("Could not write {}: {error}", path.display()));
+                    self.notice = None;
+                }
+            }
+        }
+    }
+
     fn recompute_filter(&mut self) {
         let Some(gxt) = &self.gxt else {
             self.filtered.clear();
@@ -206,6 +255,7 @@ impl App {
     fn toolbar(&mut self, ctx: &egui::Context) {
         let mut load_requested = false;
         let mut browse_requested = false;
+        let mut export_requested = None;
 
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.add_space(5.0);
@@ -229,6 +279,15 @@ impl App {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Entries, "Entries");
                 ui.selectable_value(&mut self.tab, Tab::Overview, "Overview");
+
+                ui.menu_button("Export…", |ui| {
+                    for format in [ExportFormat::Text, ExportFormat::Csv] {
+                        if ui.button(format.label()).clicked() {
+                            export_requested = Some(format);
+                            ui.close_menu();
+                        }
+                    }
+                });
 
                 if let Some(path) = &self.loaded_path {
                     ui.separator();
@@ -255,7 +314,9 @@ impl App {
             ui.add_space(3.0);
         });
 
-        if browse_requested {
+        if let Some(format) = export_requested {
+            self.export_file(format);
+        } else if browse_requested {
             self.browse_for_file();
         } else if load_requested {
             let path = self.path_field.trim().to_string();
@@ -1154,6 +1215,32 @@ mod ui_tests {
             }
             _ => {}
         }
+    }
+
+    #[test]
+    fn toolbar_offers_export_when_a_file_is_loaded() {
+        let mut app = App::new_inner(None, false);
+        app.gxt = Some(GxtFile::parse(&synthetic_gxt()).unwrap());
+
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| app.toolbar(ctx));
+        let output = ctx.run(egui::RawInput::default(), |ctx| app.toolbar(ctx));
+
+        let mut shapes = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_positions(&clipped.shape, &mut shapes);
+        }
+        assert!(
+            shapes.iter().any(|(text, _)| text.contains("Export")),
+            "the toolbar should show an export control for a loaded file"
+        );
     }
 
     #[test]

@@ -85,7 +85,7 @@ Formatting markers:
 ### Phase 3 — polish and publishing (in progress)
 
 - [ ] Language-file comparison view.
-- [ ] Plain-text/CSV export.
+- [x] Plain-text/CSV export of all entries via a native save dialog.
 - [ ] README screenshots.
 - [ ] Keyboard navigation in the entry list.
 - [x] GitHub publication: code-only, no game data, no built binaries.

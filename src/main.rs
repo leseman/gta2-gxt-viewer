@@ -242,7 +242,7 @@ impl App {
             return;
         }
 
-        if self.tab != Tab::Entries || ctx.wants_keyboard_input() {
+        if self.tab != Tab::Entries || ctx.egui_wants_keyboard_input() {
             return;
         }
 
@@ -427,7 +427,7 @@ impl App {
         let mut action = None;
         let mut cancel = false;
 
-        let response = egui::Modal::new(egui::Id::new("unlock-editing")).show(ctx, |ui| {
+        let response = egui::Modal::new(egui::Id::unique("unlock-editing")).show(ctx, |ui| {
             ui.set_max_width(560.0);
             ui.heading("Unlock editing?");
             ui.add_space(6.0);
@@ -524,7 +524,7 @@ impl App {
         let count = self.dirty_entries.len();
         let mut discard = false;
         let mut cancel = false;
-        let response = egui::Modal::new(egui::Id::new("revert-editing")).show(ctx, |ui| {
+        let response = egui::Modal::new(egui::Id::unique("revert-editing")).show(ctx, |ui| {
             ui.set_max_width(430.0);
             ui.heading("Discard unsaved changes?");
             ui.add_space(6.0);
@@ -565,7 +565,7 @@ impl App {
         let count = self.dirty_entries.len();
         let mut discard = false;
         let mut cancel = false;
-        let response = egui::Modal::new(egui::Id::new("pending-load")).show(ctx, |ui| {
+        let response = egui::Modal::new(egui::Id::unique("pending-load")).show(ctx, |ui| {
             ui.set_max_width(470.0);
             ui.heading("Unsaved changes");
             ui.add_space(6.0);
@@ -686,7 +686,7 @@ impl App {
         }
     }
 
-    fn toolbar(&mut self, ctx: &egui::Context) {
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
         let mut load_requested = false;
         let mut browse_requested = false;
         let mut export_requested = None;
@@ -695,7 +695,7 @@ impl App {
         let mut unlock_requested = false;
         let mut lock_requested = false;
 
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+        egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(5.0);
             ui.horizontal(|ui| {
                 ui.label("GXT file");
@@ -722,7 +722,7 @@ impl App {
                     for format in [ExportFormat::Text, ExportFormat::Csv] {
                         if ui.button(format.label()).clicked() {
                             export_requested = Some(format);
-                            ui.close_menu();
+                            ui.close();
                         }
                     }
                 });
@@ -824,13 +824,13 @@ impl App {
         }
     }
 
-    fn entries_tab(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("entry-list")
+    fn entries_tab(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::left("entry-list")
             .resizable(true)
-            .default_width(330.0)
-            .show(ctx, |ui| self.entry_list(ui));
+            .default_size(330.0)
+            .show(ui, |ui| self.entry_list(ui));
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| self.entry_detail(ui));
@@ -1248,33 +1248,34 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         let dropped = ctx.input(|input| {
             input
                 .raw
                 .dropped_files
-                .iter()
-                .find_map(|file| file.path.clone())
+                .first()
+                .map(|file| file.path().to_path_buf())
         });
         if let Some(path) = dropped {
             self.request_load_path(path);
         }
 
-        self.handle_shortcuts(ctx);
-        self.toolbar(ctx);
+        self.handle_shortcuts(&ctx);
+        self.toolbar(ui);
 
         match self.tab {
-            Tab::Entries => self.entries_tab(ctx),
+            Tab::Entries => self.entries_tab(ui),
             Tab::Overview => {
-                egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| self.overview(ui));
                 });
             }
         }
 
-        self.unlock_modal(ctx);
-        self.revert_modal(ctx);
-        self.pending_load_modal(ctx);
+        self.unlock_modal(&ctx);
+        self.revert_modal(&ctx);
+        self.pending_load_modal(&ctx);
     }
 }
 
@@ -1756,6 +1757,20 @@ mod ui_tests {
         )
     }
 
+    /// Run one egui pass and discard the texture uploads.
+    ///
+    /// egui 0.38 panics if a `FullOutput` with unapplied texture deltas is
+    /// dropped, but these headless tests only inspect the generated shapes.
+    fn render(
+        ctx: &egui::Context,
+        raw: egui::RawInput,
+        run: impl FnMut(&mut egui::Ui),
+    ) -> egui::FullOutput {
+        let mut output = ctx.run_ui(raw, run);
+        output.textures_delta.clear();
+        output
+    }
+
     #[test]
     fn embeds_a_valid_app_icon() {
         let icon = eframe::icon_data::from_png_bytes(include_bytes!("icon.png")).unwrap();
@@ -1840,17 +1855,17 @@ mod ui_tests {
         let ctx = egui::Context::default();
         for tab in [Tab::Entries, Tab::Overview] {
             app.tab = tab;
-            let _ = ctx.run(egui::RawInput::default(), |ctx| match tab {
-                Tab::Entries => app.entries_tab(ctx),
+            let _ = render(&ctx, egui::RawInput::default(), |ui| match tab {
+                Tab::Entries => app.entries_tab(ui),
                 Tab::Overview => {
-                    egui::CentralPanel::default().show(ctx, |ui| app.overview(ui));
+                    egui::CentralPanel::default().show(ui, |ui| app.overview(ui));
                 }
             });
         }
 
         app.locked = false;
         app.tab = Tab::Entries;
-        let _ = ctx.run(egui::RawInput::default(), |ctx| app.entries_tab(ctx));
+        let _ = render(&ctx, egui::RawInput::default(), |ui| app.entries_tab(ui));
     }
 
     #[test]
@@ -1885,7 +1900,7 @@ mod ui_tests {
 
         let ctx = egui::Context::default();
         app.tab = Tab::Entries;
-        let _ = ctx.run(egui::RawInput::default(), |ctx| app.entries_tab(ctx));
+        let _ = render(&ctx, egui::RawInput::default(), |ui| app.entries_tab(ui));
         assert_eq!(app.selected, 3000);
     }
 
@@ -2031,7 +2046,7 @@ mod ui_tests {
             )),
             ..Default::default()
         };
-        let output = ctx.run(raw, |ctx| app.entries_tab(ctx));
+        let output = render(&ctx, raw, |ui| app.entries_tab(ui));
 
         let mut shapes = Vec::new();
         for clipped in &output.shapes {
@@ -2079,8 +2094,8 @@ mod ui_tests {
             )),
             ..Default::default()
         };
-        let output = ctx.run(raw, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| app.overview(ui));
+        let output = render(&ctx, raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.overview(ui));
         });
 
         let mut shapes = Vec::new();
@@ -2128,15 +2143,25 @@ mod ui_tests {
             ..Default::default()
         };
 
-        let _ = ctx.run(press(egui::Key::ArrowDown), |ctx| app.handle_shortcuts(ctx));
+        let _ = render(&ctx, press(egui::Key::ArrowDown), |ui| {
+            app.handle_shortcuts(ui.ctx())
+        });
         assert_eq!(app.selected, app.filtered[1]);
-        let _ = ctx.run(press(egui::Key::ArrowDown), |ctx| app.handle_shortcuts(ctx));
+        let _ = render(&ctx, press(egui::Key::ArrowDown), |ui| {
+            app.handle_shortcuts(ui.ctx())
+        });
         assert_eq!(app.selected, app.filtered[2]);
-        let _ = ctx.run(press(egui::Key::ArrowUp), |ctx| app.handle_shortcuts(ctx));
+        let _ = render(&ctx, press(egui::Key::ArrowUp), |ui| {
+            app.handle_shortcuts(ui.ctx())
+        });
         assert_eq!(app.selected, app.filtered[1]);
-        let _ = ctx.run(press(egui::Key::End), |ctx| app.handle_shortcuts(ctx));
+        let _ = render(&ctx, press(egui::Key::End), |ui| {
+            app.handle_shortcuts(ui.ctx())
+        });
         assert_eq!(app.selected, *app.filtered.last().unwrap());
-        let _ = ctx.run(press(egui::Key::Home), |ctx| app.handle_shortcuts(ctx));
+        let _ = render(&ctx, press(egui::Key::Home), |ui| {
+            app.handle_shortcuts(ui.ctx())
+        });
         assert_eq!(app.selected, app.filtered[0]);
     }
 
@@ -2153,8 +2178,8 @@ mod ui_tests {
             )),
             ..Default::default()
         };
-        let _ = ctx.run(raw, |ctx| app.toolbar(ctx));
-        let output = ctx.run(egui::RawInput::default(), |ctx| app.toolbar(ctx));
+        let _ = render(&ctx, raw, |ui| app.toolbar(ui));
+        let output = render(&ctx, egui::RawInput::default(), |ui| app.toolbar(ui));
 
         let mut shapes = Vec::new();
         for clipped in &output.shapes {

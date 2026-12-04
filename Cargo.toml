@@ -7,7 +7,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
-eframe = "0.31"
+eframe = "0.38"
 rfd = "0.18"
 
 [profile.release]

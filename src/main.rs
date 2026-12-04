@@ -85,6 +85,8 @@ struct App {
     unlock_error: Option<String>,
     show_revert_warning: bool,
     pending_load: Option<PathBuf>,
+    scroll_to_selected: bool,
+    focus_search: bool,
 }
 
 impl App {
@@ -113,6 +115,8 @@ impl App {
             unlock_error: None,
             show_revert_warning: false,
             pending_load: None,
+            scroll_to_selected: false,
+            focus_search: false,
         };
 
         let restored = restore_last.then(restore_last_path).flatten();
@@ -179,6 +183,8 @@ impl App {
         self.unlock_error = None;
         self.show_revert_warning = false;
         self.pending_load = None;
+        self.scroll_to_selected = false;
+        self.focus_search = false;
     }
 
     fn request_load_path(&mut self, path: PathBuf) {
@@ -191,6 +197,95 @@ impl App {
 
     fn has_unsaved_changes(&self) -> bool {
         !self.dirty_entries.is_empty()
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.show_unlock_warning || self.show_revert_warning || self.pending_load.is_some() {
+            return;
+        }
+
+        let open = ctx.input_mut(|input| {
+            input.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::O,
+            ))
+        });
+        if open {
+            self.browse_for_file();
+            return;
+        }
+
+        let save = ctx.input_mut(|input| {
+            input.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::S,
+            ))
+        });
+        if save {
+            if !self.locked && self.has_unsaved_changes() {
+                self.save_changes();
+            }
+            return;
+        }
+
+        let find = ctx.input_mut(|input| {
+            input.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::F,
+            ))
+        });
+        if find {
+            self.tab = Tab::Entries;
+            self.focus_search = true;
+            return;
+        }
+
+        if self.tab != Tab::Entries || ctx.wants_keyboard_input() {
+            return;
+        }
+
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+            self.move_selection(1);
+        } else if ctx
+            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+        {
+            self.move_selection(-1);
+        } else if ctx
+            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::PageDown))
+        {
+            self.move_selection(10);
+        } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::PageUp))
+        {
+            self.move_selection(-10);
+        } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Home)) {
+            self.select_filtered_position(0);
+        } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::End)) {
+            self.select_filtered_position(self.filtered.len().saturating_sub(1));
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        if self.filtered.is_empty() {
+            return;
+        }
+        let position = self
+            .filtered
+            .iter()
+            .position(|&index| index == self.selected)
+            .unwrap_or(0);
+        let target = position as isize + delta;
+        let last = self.filtered.len() as isize - 1;
+        self.select_filtered_position(target.clamp(0, last) as usize);
+    }
+
+    fn select_filtered_position(&mut self, position: usize) {
+        let Some(&index) = self.filtered.get(position) else {
+            return;
+        };
+        if index != self.selected {
+            self.selected = index;
+            self.scroll_to_selected = true;
+        }
     }
 
     fn set_entry_text(&mut self, index: usize, text: String) {
@@ -744,13 +839,15 @@ impl App {
         ui.heading("Entries");
         ui.add_space(4.0);
 
-        let mut filter_changed = ui
-            .add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Filter by key or text…")
-                    .desired_width(f32::INFINITY),
-            )
-            .changed();
+        let search = ui.add(
+            egui::TextEdit::singleline(&mut self.query)
+                .hint_text("Filter by key or text…")
+                .desired_width(f32::INFINITY),
+        );
+        if std::mem::take(&mut self.focus_search) {
+            search.request_focus();
+        }
+        let mut filter_changed = search.changed();
 
         ui.horizontal_wrapped(|ui| {
             for filter in EntryFilter::ALL {
@@ -787,24 +884,35 @@ impl App {
             let selected = self.selected;
             let visuals = ui.visuals().clone();
 
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show_rows(ui, ROW_HEIGHT, filtered.len(), |ui, rows| {
-                    for row in rows {
-                        let index = filtered[row];
-                        let entry = &entries[index];
-                        let job = entry_row_job(
-                            entry,
-                            visuals.text_color(),
-                            visuals.weak_text_color(),
-                            visuals.warn_fg_color,
-                            dirty_entries.contains(&index),
-                        );
-                        if entry_row(ui, selected == index, job).clicked() {
-                            clicked = Some(index);
-                        }
+            let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
+            if std::mem::take(&mut self.scroll_to_selected) {
+                let position = filtered
+                    .iter()
+                    .position(|&index| index == selected)
+                    .unwrap_or(0);
+                let row_height = ROW_HEIGHT + ui.spacing().item_spacing.y;
+                let viewport_height = ui.available_height();
+                let offset =
+                    position as f32 * row_height - (viewport_height - ROW_HEIGHT).max(0.0) / 2.0;
+                scroll = scroll.vertical_scroll_offset(offset.max(0.0));
+            }
+
+            scroll.show_rows(ui, ROW_HEIGHT, filtered.len(), |ui, rows| {
+                for row in rows {
+                    let index = filtered[row];
+                    let entry = &entries[index];
+                    let job = entry_row_job(
+                        entry,
+                        visuals.text_color(),
+                        visuals.weak_text_color(),
+                        visuals.warn_fg_color,
+                        dirty_entries.contains(&index),
+                    );
+                    if entry_row(ui, selected == index, job).clicked() {
+                        clicked = Some(index);
                     }
-                });
+                }
+            });
         }
 
         if let Some(index) = clicked {
@@ -1004,97 +1112,95 @@ impl App {
             .count();
         let named = gxt.entries.len() - numeric;
 
-        ui.heading("File overview");
-        ui.add_space(4.0);
-
-        egui::Grid::new("file-overview")
-            .num_columns(2)
-            .spacing([14.0, 5.0])
-            .show(ui, |ui| {
-                ui.label("Path");
-                ui.monospace(
-                    self.loaded_path
-                        .as_ref()
-                        .map(|path| path.display().to_string())
-                        .unwrap_or_default(),
-                );
-                ui.end_row();
-
-                ui.label("Language");
-                ui.monospace(format!(
-                    "{} ({})",
-                    gxt.language.label(),
-                    gxt.language.code()
-                ));
-                ui.end_row();
-
-                ui.label("Version");
-                ui.monospace(gxt.version.to_string());
-                ui.end_row();
-
-                ui.label("File size");
-                ui.monospace(format_bytes(self.file_size));
-                ui.end_row();
-
-                ui.label("Entries");
-                ui.monospace(gxt.entries.len().to_string());
-                ui.end_row();
-
-                ui.label("Dialogue lines");
-                ui.monospace(gxt.dialogue_count().to_string());
-                ui.end_row();
-
-                ui.label("Numeric keys");
-                ui.monospace(numeric.to_string());
-                ui.end_row();
-
-                ui.label("Named keys");
-                ui.monospace(named.to_string());
-                ui.end_row();
-
-                ui.label("TKEY block");
-                ui.monospace(format!(
-                    "0x{:X}, {}",
-                    gxt.tkey_offset,
-                    format_bytes(gxt.tkey_size)
-                ));
-                ui.end_row();
-
-                ui.label("TDAT block");
-                ui.monospace(format!(
-                    "0x{:X}, {}",
-                    gxt.tdat_offset,
-                    format_bytes(gxt.tdat_size)
-                ));
-                ui.end_row();
-            });
-
-        ui.add_space(8.0);
-        ui.separator();
-        ui.heading("Speakers");
-        ui.add_space(4.0);
+        let path = self
+            .loaded_path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        let language = format!("{} ({})", gxt.language.label(), gxt.language.code());
+        let file_size = format_bytes(self.file_size);
 
         let mut speakers = gxt.speaker_counts();
         speakers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        if speakers.is_empty() {
-            ui.label("No dialogue speaker codes were found in this file.");
-        } else {
-            egui::Grid::new("speaker-table")
+        ui.columns(2, |columns| {
+            columns[0].heading("File overview");
+            columns[0].add_space(4.0);
+            egui::Grid::new("file-overview")
                 .num_columns(2)
-                .striped(true)
-                .spacing([20.0, 4.0])
-                .show(ui, |ui| {
-                    ui.strong("Speaker");
-                    ui.strong("Entries");
+                .spacing([14.0, 5.0])
+                .show(&mut columns[0], |ui| {
+                    ui.label("Path");
+                    ui.add(egui::Label::new(RichText::new(&path).monospace()).truncate())
+                        .on_hover_text(&path);
                     ui.end_row();
-                    for (speaker, count) in &speakers {
-                        ui.monospace(speaker);
-                        ui.monospace(count.to_string());
-                        ui.end_row();
-                    }
+
+                    ui.label("Language");
+                    ui.monospace(&language);
+                    ui.end_row();
+
+                    ui.label("Version");
+                    ui.monospace(gxt.version.to_string());
+                    ui.end_row();
+
+                    ui.label("File size");
+                    ui.monospace(&file_size);
+                    ui.end_row();
+
+                    ui.label("Entries");
+                    ui.monospace(gxt.entries.len().to_string());
+                    ui.end_row();
+
+                    ui.label("Dialogue lines");
+                    ui.monospace(gxt.dialogue_count().to_string());
+                    ui.end_row();
+
+                    ui.label("Numeric keys");
+                    ui.monospace(numeric.to_string());
+                    ui.end_row();
+
+                    ui.label("Named keys");
+                    ui.monospace(named.to_string());
+                    ui.end_row();
+
+                    ui.label("TKEY block");
+                    ui.monospace(format!(
+                        "0x{:X}, {}",
+                        gxt.tkey_offset,
+                        format_bytes(gxt.tkey_size)
+                    ));
+                    ui.end_row();
+
+                    ui.label("TDAT block");
+                    ui.monospace(format!(
+                        "0x{:X}, {}",
+                        gxt.tdat_offset,
+                        format_bytes(gxt.tdat_size)
+                    ));
+                    ui.end_row();
                 });
-        }
+
+            columns[1].heading("Speakers");
+            columns[1].add_space(4.0);
+            if speakers.is_empty() {
+                columns[1].label("No dialogue speaker codes were found in this file.");
+            } else {
+                egui::Grid::new("speaker-table")
+                    .num_columns(2)
+                    .striped(true)
+                    .spacing([20.0, 4.0])
+                    .show(&mut columns[1], |ui| {
+                        ui.strong("Speaker");
+                        ui.strong("Entries");
+                        ui.end_row();
+                        for (speaker, count) in &speakers {
+                            ui.monospace(speaker);
+                            ui.monospace(count.to_string());
+                            ui.end_row();
+                        }
+                    });
+            }
+        });
 
         ui.add_space(8.0);
         ui.separator();
@@ -1105,6 +1211,33 @@ impl App {
              byte after the TDAT header. Text uses GTA2's own character table, so \
              accented EFIGS characters and gang speaker codes are decoded explicitly.",
         );
+        ui.add_space(4.0);
+        ui.label(RichText::new("Text markers").strong());
+        egui::Grid::new("format-markers")
+            .num_columns(2)
+            .spacing([12.0, 3.0])
+            .show(ui, |ui| {
+                ui.monospace("*");
+                ui.label("line break (credits screen only)");
+                ui.end_row();
+
+                ui.monospace("#W  #B  #C  #G");
+                ui.label("credits colours: white, blue, cyan and green");
+                ui.end_row();
+
+                ui.monospace("#");
+                ui.label("toggles the light-blue highlight in mission and menu text");
+                ui.end_row();
+
+                ui.monospace("&");
+                ui.label("marks the next character as a keyboard accelerator in menus");
+                ui.end_row();
+
+                ui.monospace("@  _  {  |");
+                ui.label("stored in GTA2's table as the glyphs ™  °  ❤  ◯");
+                ui.end_row();
+            });
+        ui.add_space(4.0);
         ui.label(
             "Editing is locked by default. Unlocking asks for a backup, and the .gxt \
              file is only written when you press Save.",
@@ -1125,6 +1258,7 @@ impl eframe::App for App {
             self.request_load_path(path);
         }
 
+        self.handle_shortcuts(ctx);
         self.toolbar(ctx);
 
         match self.tab {
@@ -1813,7 +1947,7 @@ mod ui_tests {
             shapes
                 .iter()
                 .find(|(text, _)| text.starts_with(&format!("{key}\n")))
-                .map(|(_, x)| *x)
+                .map(|(_, position)| position.x)
         };
 
         let short = row_x("A").expect("short row was painted");
@@ -1821,9 +1955,9 @@ mod ui_tests {
         assert_eq!(short, long, "every row must start at the same x position");
     }
 
-    fn collect_text_positions(shape: &egui::Shape, out: &mut Vec<(String, f32)>) {
+    fn collect_text_positions(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
         match shape {
-            egui::Shape::Text(text) => out.push((text.galley.text().to_string(), text.pos.x)),
+            egui::Shape::Text(text) => out.push((text.galley.text().to_string(), text.pos)),
             egui::Shape::Vec(shapes) => {
                 for shape in shapes {
                     collect_text_positions(shape, out);
@@ -1831,6 +1965,84 @@ mod ui_tests {
             }
             _ => {}
         }
+    }
+
+    #[test]
+    fn overview_places_file_overview_and_speakers_in_columns() {
+        let data = synthetic_gxt();
+        let gxt = GxtFile::parse(&data).unwrap();
+        let mut app = App::new_inner(None, false);
+        app.file_size = data.len();
+        app.gxt = Some(gxt);
+        app.recompute_filter();
+
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.overview(ui));
+        });
+
+        let mut shapes = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_positions(&clipped.shape, &mut shapes);
+        }
+        let position = |label: &str| {
+            shapes
+                .iter()
+                .find(|(text, _)| text == label)
+                .map(|(_, position)| *position)
+                .unwrap_or_else(|| panic!("{label} heading was not painted"))
+        };
+
+        let overview = position("File overview");
+        let speakers = position("Speakers");
+        assert_eq!(
+            overview.y, speakers.y,
+            "both sections should start at the same height"
+        );
+        assert!(
+            speakers.x > overview.x,
+            "Speakers should be in the right-hand column"
+        );
+    }
+
+    #[test]
+    fn keyboard_arrows_move_the_selection_through_the_filtered_list() {
+        let data = synthetic_gxt();
+        let gxt = GxtFile::parse(&data).unwrap();
+        let mut app = App::new_inner(None, false);
+        app.gxt = Some(gxt);
+        app.recompute_filter();
+        app.selected = app.filtered[0];
+
+        let ctx = egui::Context::default();
+        let press = |key| egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        let _ = ctx.run(press(egui::Key::ArrowDown), |ctx| app.handle_shortcuts(ctx));
+        assert_eq!(app.selected, app.filtered[1]);
+        let _ = ctx.run(press(egui::Key::ArrowDown), |ctx| app.handle_shortcuts(ctx));
+        assert_eq!(app.selected, app.filtered[2]);
+        let _ = ctx.run(press(egui::Key::ArrowUp), |ctx| app.handle_shortcuts(ctx));
+        assert_eq!(app.selected, app.filtered[1]);
+        let _ = ctx.run(press(egui::Key::End), |ctx| app.handle_shortcuts(ctx));
+        assert_eq!(app.selected, *app.filtered.last().unwrap());
+        let _ = ctx.run(press(egui::Key::Home), |ctx| app.handle_shortcuts(ctx));
+        assert_eq!(app.selected, app.filtered[0]);
     }
 
     #[test]

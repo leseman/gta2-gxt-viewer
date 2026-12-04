@@ -79,9 +79,11 @@ Formatting markers:
 - [x] Raw text view with markers visible.
 - [x] Entry metadata, speaker label and raw code-unit hex dump.
 - [x] Copy text/key to the clipboard.
-- [x] File overview with language, version, block sizes and speaker counts.
+- [x] File overview and speaker counts side by side, with language, version and
+      block sizes.
 - [x] UI smoke test renders every tab with synthetic data.
 - [x] CI: fmt, check, clippy, tests.
+- [x] Format notes list the text markers (`*`, `#` colours, `&`).
 
 ### Phase 3 — polish and publishing (in progress)
 
@@ -92,7 +94,7 @@ Formatting markers:
 - [x] Save, revert and unsaved-change prompts.
 - [x] GTA2 character-table re-encoding and offset rebuilding for edited text.
 - [ ] README screenshots.
-- [ ] Keyboard navigation in the entry list.
+- [x] Keyboard navigation in the entry list, with open/save/search shortcuts.
 - [x] GitHub publication: code-only, no game data, no built binaries.
 
 ## Data policy and `.gitignore`

@@ -36,8 +36,9 @@ default; the file is only written when you explicitly unlock editing and press
 - warn before unlocking, offer to back up the source file, and only write to
   the source when you press **Save**;
 - revert unsaved edits or warn before opening another file;
-- show a file overview with language, version, TKEY/TDAT block sizes and a
-  per-speaker entry count.
+- navigate entries with the keyboard and use common shortcuts;
+- show a file overview and speaker counts side by side, including language,
+  version, TKEY/TDAT block sizes and per-speaker counts.
 
 ## Requirements
 
@@ -152,6 +153,20 @@ partial write cannot leave a half-written `.gxt`. **Revert…** discards unsaved
 changes. Opening another file while edits are unsaved also asks for
 confirmation.
 
+## Keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Cmd/Ctrl+O` | Open a `.gxt` file |
+| `Cmd/Ctrl+S` | Save unsaved edits while editing is unlocked |
+| `Cmd/Ctrl+F` | Focus the entry search box |
+| `↑` / `↓` | Previous / next entry |
+| `Page Up` / `Page Down` | Move ten entries |
+| `Home` / `End` | First / last entry |
+
+Arrow-key navigation is disabled while a text field has focus, so you can still
+move the caret normally.
+
 ## GXT format notes
 
 A GTA2 GXT file is a small dictionary:
@@ -170,11 +185,14 @@ A GTA2 GXT file is a small dictionary:
   table. Some strings also use direct Unicode/Latin-1 accented characters.
 - The first 16-bit value of a dialogue string can be a gang speaker/icon code
   (`0x216B`–`0x217A`). The viewer extracts it and shows the speaker name.
-- `#` toggles the light-blue highlight colour. `&` marks the keyboard
-  accelerator in a menu entry.
-- The `credits` entry is special: it uses `#W`, `#B`, `#C` and `#G` colour
-  codes, and `*` for line breaks. The viewer detects that key and renders the
-  colours instead of treating `#` as a toggle.
+- `#` toggles the light-blue highlight colour in mission and menu text.
+- `&` marks the next character as a keyboard accelerator in a menu entry.
+- The `credits` entry is special: `#W`, `#B`, `#C` and `#G` select white, blue,
+  cyan and green, and `*` starts a new line. The viewer detects that key and
+  renders the colours instead of treating `#` as a toggle.
+- Codes `0x40`, `0x5F`, `0x7B` and `0x7C` are not ASCII `@`, `_`, `{` and `|`
+  in GTA2's table: they display as `™`, `°`, `❤` and `◯`. The viewer decodes
+  and re-encodes them using those glyphs.
 
 The parser itself only reads the file. Saving is a separate, explicit step:
 the serializer keeps each unmodified entry's original code units, rebuilds the

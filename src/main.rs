@@ -10,8 +10,10 @@ mod gxt;
 
 use eframe::egui::{self, Color32, FontId, RichText, Stroke};
 use export::ExportFormat;
-use gxt::{styled_runs, GxtEntry, GxtFile};
+use gxt::{styled_runs, GxtEntry, GxtFile, MAX_FILE_SIZE};
 use std::collections::BTreeSet;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -135,7 +137,7 @@ impl App {
         self.path_field = display_path.clone();
         self.reset_editing_state();
 
-        let data = match std::fs::read(&path) {
+        let data = match read_file_limited(&path, MAX_FILE_SIZE) {
             Ok(data) => data,
             Err(error) => {
                 self.file_size = 0;
@@ -143,7 +145,7 @@ impl App {
                 self.filtered.clear();
                 self.loaded_path = Some(path);
                 self.notice = None;
-                self.error = Some(format!("Could not read {display_path}: {error}"));
+                self.error = Some(error);
                 return;
             }
         };
@@ -1569,6 +1571,37 @@ fn remember_last_path(path: &Path) {
     let _ = std::fs::write(config, path.to_string_lossy().as_bytes());
 }
 
+fn read_file_limited(path: &Path, max_size: usize) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("Could not inspect {}: {error}", path.display()))?;
+    if metadata.len() > max_size as u64 {
+        return Err(format!(
+            "{} is too large for the viewer ({} bytes; limit is {} bytes).",
+            path.display(),
+            metadata.len(),
+            max_size
+        ));
+    }
+
+    let mut data = Vec::new();
+    file.take((max_size as u64).saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+
+    if data.len() > max_size {
+        return Err(format!(
+            "{} grew past the viewer limit of {} bytes while being read.",
+            path.display(),
+            max_size
+        ));
+    }
+
+    Ok(data)
+}
+
 fn backup_dir() -> PathBuf {
     if let Some(directory) = std::env::var_os("GXT_VIEWER_BACKUP_DIR") {
         return PathBuf::from(directory);
@@ -1623,23 +1656,47 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "gxt".to_string());
-    let temporary = parent.join(format!(".{file_name}.tmp-{}", std::process::id()));
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
 
-    if let Err(error) = std::fs::write(&temporary, bytes) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error.to_string());
+    for attempt in 0..100 {
+        let temporary = parent.join(format!(".{file_name}.tmp-{pid}-{stamp}-{attempt}"));
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+
+        if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error.to_string());
+        }
+        drop(file);
+
+        if let Ok(metadata) = std::fs::metadata(path) {
+            let _ = std::fs::set_permissions(&temporary, metadata.permissions());
+        }
+
+        if let Err(error) = std::fs::rename(&temporary, path) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error.to_string());
+        }
+
+        return Ok(());
     }
 
-    if let Ok(metadata) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(&temporary, metadata.permissions());
-    }
-
-    if let Err(error) = std::fs::rename(&temporary, path) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error.to_string());
-    }
-
-    Ok(())
+    Err(format!(
+        "Could not create a unique temporary file next to {}.",
+        path.display()
+    ))
 }
 
 #[cfg(test)]
@@ -1888,6 +1945,44 @@ mod ui_tests {
             Some(gxt::GxtSpeaker::new(0x2179))
         );
         assert_eq!(reparsed.entries[2].text, "&Join");
+
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn read_file_limited_enforces_the_size_limit() {
+        let directory =
+            std::env::temp_dir().join(format!("gxt-viewer-read-limit-test-{}", std::process::id()));
+        let path = directory.join("example.gxt");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(&path, b"12345678").unwrap();
+
+        assert_eq!(read_file_limited(&path, 8).unwrap(), b"12345678");
+        let error = read_file_limited(&path, 7).unwrap_err();
+        assert!(error.contains("too large"), "{error}");
+
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_save_does_not_follow_a_symlink_at_the_old_temporary_path() {
+        use std::os::unix::fs::symlink;
+
+        let directory =
+            std::env::temp_dir().join(format!("gxt-viewer-atomic-test-{}", std::process::id()));
+        let path = directory.join("example.gxt");
+        let victim = directory.join("victim.txt");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::write(&victim, b"untouched").unwrap();
+
+        let old_temporary = directory.join(format!(".example.gxt.tmp-{}", std::process::id()));
+        symlink(&victim, &old_temporary).unwrap();
+
+        write_atomic(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
 
         std::fs::remove_dir_all(&directory).unwrap();
     }

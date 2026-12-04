@@ -154,6 +154,24 @@ fn escape_text(text: &str) -> String {
 }
 
 fn csv_field(field: &str) -> String {
+    // Spreadsheet programs may execute cells that begin with a formula
+    // character. Prefix those fields with an apostrophe so exported GXT text
+    // stays data even when it contains something like `=HYPERLINK(...)`.
+    let first = field
+        .trim_start_matches([' ', '\t', '\r', '\n'])
+        .chars()
+        .next();
+    let formula_like = first.is_some_and(|ch| matches!(ch, '=' | '+' | '-' | '@'));
+    let starts_with_control = field.starts_with('\t') || field.starts_with('\r');
+
+    let guarded;
+    let field = if formula_like || starts_with_control {
+        guarded = format!("'{field}");
+        guarded.as_str()
+    } else {
+        field
+    };
+
     if field.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", field.replace('"', "\"\""))
     } else {
@@ -214,6 +232,20 @@ mod tests {
             .starts_with("key,speaker,speaker_code,text,decoded_text,offset,code_units,bytes\n"));
         assert!(output.contains("1001,Yakuza,0x2179,\"#Hi, \"\"there\"\"\nnext\""));
         assert!(output.ends_with("menu,,,&Join,Join,4,2,4\n"), "{output:?}");
+    }
+
+    #[test]
+    fn csv_export_neutralises_formula_like_fields() {
+        let mut gxt = sample();
+        gxt.entries[0].key = "=KEY".to_string();
+        gxt.entries[0].text = "=cmd|' /C calc'!A0".to_string();
+        gxt.entries[1].text = "\t+SUM(1,2)".to_string();
+
+        let output = export_csv(&gxt, None);
+        assert!(output.contains("'=KEY,"), "{output:?}");
+        assert!(output.contains("'=cmd|' /C calc'!A0"), "{output:?}");
+        assert!(output.contains("'\t+SUM(1,2)"), "{output:?}");
+        assert!(!output.contains("\n=KEY,"), "{output:?}");
     }
 
     #[test]

@@ -121,8 +121,11 @@ key,speaker,speaker_code,text,decoded_text,offset,code_units,bytes
 
 `text` keeps the GTA2 formatting markers; `decoded_text` is the readable form
 with markers removed. Fields containing commas, quotes or newlines are quoted
-as standard CSV. Both exports are UTF-8 and contain every entry in the file,
-regardless of the current list filter or search query.
+as standard CSV. Fields whose first non-space character is a spreadsheet
+formula character (`=`, `+`, `-`, `@`), or that begin with a tab/CR, get an
+apostrophe prefix so opening the CSV in Excel or LibreOffice treats GXT text as
+data rather than a formula. Both exports are UTF-8 and contain every entry in
+the file, regardless of the current list filter or search query.
 
 Exporting never changes the source `.gxt` file.
 
@@ -148,10 +151,11 @@ a character that GTA2's character table cannot store.
 
 Press **Save** to write the file. The save is validated first, unmodified
 entries keep their original code units, changed strings are re-encoded with
-GTA2's character table, and the file is replaced through a temporary file so a
-partial write cannot leave a half-written `.gxt`. **Revert…** discards unsaved
-changes. Opening another file while edits are unsaved also asks for
-confirmation.
+GTA2's character table, and the file is replaced through a uniquely created
+temporary file in the same directory, so a partial write cannot leave a
+half-written `.gxt` and a pre-existing symlink cannot redirect the write.
+**Revert…** discards unsaved changes. Opening another file while edits are
+unsaved also asks for confirmation.
 
 ## Keyboard shortcuts
 
@@ -193,6 +197,10 @@ A GTA2 GXT file is a small dictionary:
 - Codes `0x40`, `0x5F`, `0x7B` and `0x7C` are not ASCII `@`, `_`, `{` and `|`
   in GTA2's table: they display as `™`, `°`, `❤` and `◯`. The viewer decodes
   and re-encodes them using those glyphs.
+
+To keep malformed or hostile files from exhausting memory, the viewer refuses
+files larger than 64 MiB, more than 100,000 entries, strings longer than 64K
+code units, or more than 32 million total code units.
 
 The parser itself only reads the file. Saving is a separate, explicit step:
 the serializer keeps each unmodified entry's original code units, rebuilds the

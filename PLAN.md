@@ -93,6 +93,9 @@ Formatting markers:
 - [x] Optional pre-edit backup in the git-ignored `backups/` folder.
 - [x] Save, revert and unsaved-change prompts.
 - [x] GTA2 character-table re-encoding and offset rebuilding for edited text.
+- [x] CSV formula neutralization on export.
+- [x] Parser limits for file, entry, string and total text size.
+- [x] Exclusively created temporary files for atomic saves.
 - [ ] README screenshots.
 - [x] Keyboard navigation in the entry list, with open/save/search shortcuts.
 - [x] GitHub publication: code-only, no game data, no built binaries.

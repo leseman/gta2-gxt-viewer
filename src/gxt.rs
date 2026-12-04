@@ -20,7 +20,35 @@
 /// Size of one TKEY record.
 pub const TKEY_ENTRY_SIZE: usize = 12;
 
+/// Largest `.gxt` file the viewer will read into memory.
+///
+/// GTA2 language files are tiny, so this is deliberately far above any real
+/// file while still bounding the damage a malformed or hostile file can do.
+pub const MAX_FILE_SIZE: usize = 64 * 1024 * 1024;
+
 const MIN_FILE_SIZE: usize = 6 + 8;
+const MAX_ENTRIES: usize = 100_000;
+const MAX_STRING_UNITS: usize = 64 * 1024;
+const MAX_TOTAL_TEXT_UNITS: usize = 32 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct ParseLimits {
+    max_file_size: usize,
+    max_entries: usize,
+    max_string_units: usize,
+    max_total_text_units: usize,
+}
+
+impl Default for ParseLimits {
+    fn default() -> Self {
+        Self {
+            max_file_size: MAX_FILE_SIZE,
+            max_entries: MAX_ENTRIES,
+            max_string_units: MAX_STRING_UNITS,
+            max_total_text_units: MAX_TOTAL_TEXT_UNITS,
+        }
+    }
+}
 
 /// The language encoded in the file magic (`GBLE`, `GBLF`, ...).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,10 +235,22 @@ pub struct GxtFile {
 
 impl GxtFile {
     pub fn parse(data: &[u8]) -> Result<Self, String> {
+        Self::parse_with_limits(data, ParseLimits::default())
+    }
+
+    fn parse_with_limits(data: &[u8], limits: ParseLimits) -> Result<Self, String> {
         if data.len() < MIN_FILE_SIZE {
             return Err(format!(
                 "File is too small to be a GXT file ({} bytes).",
                 data.len()
+            ));
+        }
+
+        if data.len() > limits.max_file_size {
+            return Err(format!(
+                "File is too large for the viewer ({} bytes; limit is {} bytes).",
+                data.len(),
+                limits.max_file_size
             ));
         }
 
@@ -258,7 +298,18 @@ impl GxtFile {
 
         let tdat_data = &data[tdat_start..tdat_end];
         let entry_count = tkey_size / TKEY_ENTRY_SIZE;
-        let mut entries = Vec::with_capacity(entry_count);
+        if entry_count > limits.max_entries {
+            return Err(format!(
+                "File contains {entry_count} entries; the viewer limit is {}.",
+                limits.max_entries
+            ));
+        }
+
+        let mut entries = Vec::new();
+        entries
+            .try_reserve(entry_count)
+            .map_err(|_| "Not enough memory to load the entry table.".to_string())?;
+        let mut total_text_units = 0usize;
 
         for index in 0..entry_count {
             let record = tkey_start + index * TKEY_ENTRY_SIZE;
@@ -268,7 +319,10 @@ impl GxtFile {
                 .expect("slice length is checked above");
             let key = decode_key(&raw_key);
 
-            let (raw_units, _consumed) = read_string(tdat_data, offset as usize)?;
+            let remaining_units = limits.max_total_text_units.saturating_sub(total_text_units);
+            let allowed_units = remaining_units.min(limits.max_string_units);
+            let (raw_units, _consumed) = read_string(tdat_data, offset as usize, allowed_units)?;
+            total_text_units += raw_units.len();
             let (speaker, text) = decode_units(&raw_units);
 
             entries.push(GxtEntry {
@@ -415,7 +469,11 @@ fn decode_key(raw: &[u8]) -> String {
 }
 
 /// Read a NUL-terminated UTF-16LE string from TDAT data.
-fn read_string(data: &[u8], offset: usize) -> Result<(Vec<u16>, usize), String> {
+///
+/// `max_units` bounds both the per-string length and the total text budget
+/// shared by all entries, so many entries pointing at one long string cannot
+/// multiply memory use without limit.
+fn read_string(data: &[u8], offset: usize, max_units: usize) -> Result<(Vec<u16>, usize), String> {
     if offset > data.len() {
         return Err(format!(
             "Text offset {offset} is outside the TDAT data ({} bytes).",
@@ -430,6 +488,11 @@ fn read_string(data: &[u8], offset: usize) -> Result<(Vec<u16>, usize), String> 
         position += 2;
         if unit == 0 {
             return Ok((units, position - offset));
+        }
+        if units.len() >= max_units {
+            return Err(format!(
+                "Text at offset {offset} is longer than the {max_units}-code-unit limit."
+            ));
         }
         units.push(unit);
     }
@@ -861,6 +924,48 @@ mod tests {
         let mut bad_tkey_size = build_gxt(b'E', &[("A", &[0x0041])]);
         bad_tkey_size[10..14].copy_from_slice(&(TKEY_ENTRY_SIZE as u32 + 1).to_le_bytes());
         assert!(GxtFile::parse(&bad_tkey_size).is_err());
+    }
+
+    #[test]
+    fn enforces_parser_limits() {
+        let data = build_gxt(b'E', &[("A", &[0x0041, 0x0042]), ("B", &[0x0043, 0x0044])]);
+
+        let file_size = GxtFile::parse_with_limits(
+            &data,
+            ParseLimits {
+                max_file_size: data.len() - 1,
+                ..ParseLimits::default()
+            },
+        );
+        assert!(file_size.unwrap_err().contains("too large"));
+
+        let entries = GxtFile::parse_with_limits(
+            &data,
+            ParseLimits {
+                max_entries: 1,
+                ..ParseLimits::default()
+            },
+        );
+        assert!(entries.unwrap_err().contains("entries"));
+
+        let string = GxtFile::parse_with_limits(
+            &data,
+            ParseLimits {
+                max_string_units: 1,
+                ..ParseLimits::default()
+            },
+        );
+        assert!(string.unwrap_err().contains("code-unit limit"));
+
+        let total = GxtFile::parse_with_limits(
+            &data,
+            ParseLimits {
+                max_string_units: 10,
+                max_total_text_units: 3,
+                ..ParseLimits::default()
+            },
+        );
+        assert!(total.unwrap_err().contains("code-unit limit"));
     }
 
     #[test]

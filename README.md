@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/leseman/gta2-gxt-viewer/actions/workflows/ci.yml/badge.svg)](https://github.com/leseman/gta2-gxt-viewer/actions/workflows/ci.yml)
 
-A small, standalone viewer and optional editor for GTA2 `.gxt` game text files.
+A small, standalone viewer and editor for GTA2 `.gxt` game text files.
 It lists every key in a file, decodes the text with GTA2's own character table,
 and shows dialogue speaker codes and formatting markers. Editing is locked by
 default; the file is only written when you explicitly unlock editing and press
@@ -12,15 +12,13 @@ default; the file is only written when you explicitly unlock editing and press
 > and point the viewer at your own `.gxt` file. The `.gitignore` deliberately
 > excludes `.gxt`, `.sty`, `.gmp`, `.scr`, audio, movie and other game assets.
 
-## Status
-
-The MVP can:
+## Features
 
 - load a `.gxt` file from the command line, a path field, a native file
   browser, or drag-and-drop;
 - reopen the last successfully loaded file automatically;
 - list all entries with virtualised scrolling, so large files such as
-  `e.gxt` (2,595 entries) stay responsive;
+  stay responsive;
 - filter entries by all, dialogue lines, numeric keys, or named keys;
 - search keys and decoded text;
 - show the decoded text with GTA2's `#` highlight toggles and `&` menu
@@ -40,12 +38,6 @@ The MVP can:
 - revert unsaved edits or warn before opening another file;
 - show a file overview with language, version, TKEY/TDAT block sizes and a
   per-speaker entry count.
-
-Planned next:
-
-1. Add a side-by-side comparison of two language files.
-2. Add screenshots to the README.
-3. Polish keyboard navigation and the overall UI.
 
 ## Requirements
 
@@ -188,17 +180,6 @@ The parser itself only reads the file. Saving is a separate, explicit step:
 the serializer keeps each unmodified entry's original code units, rebuilds the
 TDAT block so edited strings can change length, and writes fresh offsets for
 every entry. Unmodified keys are preserved byte-for-byte.
-
-## Data policy
-
-This is a code-only project. Game files are never committed:
-
-- `data/` is ignored.
-- `backups/` is ignored so local pre-edit copies are never committed.
-- GXT, STY, GMP, SCR, SDT/RAW, WAV and BIK files are ignored by extension.
-- Put your own game files anywhere outside this repository.
-- The viewer only reads the file you point it at until you unlock editing and
-  press **Save**.
 
 ## Credits
 

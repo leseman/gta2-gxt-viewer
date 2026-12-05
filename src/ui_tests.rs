@@ -3,6 +3,7 @@
 use crate::app::{App, EntryFilter, SourceKind, Tab};
 use crate::export::{self, ExportFormat};
 use crate::fxt;
+use crate::gta1fxt;
 use crate::gxt::{self, GxtFile};
 use crate::storage::{
     backup_file_to, format_bytes, read_file_limited, remember_last_path, restore_last_path,
@@ -289,7 +290,7 @@ fn fxt_files_open_and_can_be_edited_and_saved() {
     let mut app = App::new_inner(None, false);
     app.load_path(path.clone());
     assert!(app.error.is_none(), "{:?}", app.error);
-    assert_eq!(app.format, SourceKind::Fxt);
+    assert_eq!(app.format, SourceKind::PsxFxt);
     assert!(app.fxt_info.is_some());
     assert!(app.locked);
     let gxt = app.gxt.as_ref().expect("FXT file should be loaded");
@@ -334,6 +335,102 @@ fn fxt_files_open_and_can_be_edited_and_saved() {
     let _ = render(&ctx, egui::RawInput::default(), |ui| app.entries_tab(ui));
     app.tab = Tab::Overview;
     let _ = render(&ctx, egui::RawInput::default(), |ui| app.overview(ui));
+
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn gta1_fxt_files_open_and_can_be_edited_and_saved() {
+    let directory =
+        std::env::temp_dir().join(format!("gxt-viewer-gta1-test-{}", std::process::id()));
+    let path = directory.join("AMERICAN.FXT");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(
+        &path,
+        gta1fxt::build_fxt(&[
+            ("1001", "Original text\nSecond line."),
+            ("MENU", "&Options"),
+        ]),
+    )
+    .unwrap();
+
+    let mut app = App::new_inner(None, false);
+    app.load_path(path.clone());
+    assert!(app.error.is_none(), "{:?}", app.error);
+    assert_eq!(app.format, SourceKind::Gta1Fxt);
+    assert!(app.gta1_info.is_some());
+    assert!(app.fxt_info.is_none());
+    assert!(app.locked);
+
+    let gxt = app.gxt.as_ref().expect("GTA1 FXT file should be loaded");
+    assert_eq!(gxt.entries.len(), 2);
+    assert_eq!(gxt.entries[0].key, "1001");
+    assert_eq!(gxt.entries[0].text, "Original text\nSecond line.");
+    assert_eq!(gxt.entries[0].code_unit_bytes, 1);
+    assert!(!gxt.entries[0].markup);
+    assert_eq!(gxt.entries[1].key, "MENU");
+
+    // Saving is refused while editing is locked.
+    app.save_changes();
+    assert!(
+        app.error
+            .as_deref()
+            .is_some_and(|error| error.contains("Unlock")),
+        "{:?}",
+        app.error
+    );
+
+    // The editor rejects text the format cannot store.
+    app.locked = false;
+    app.set_entry_text(0, "bad [ record".to_string());
+    app.save_changes();
+    assert!(
+        app.error
+            .as_deref()
+            .is_some_and(|error| error.contains("starts a record name")),
+        "{:?}",
+        app.error
+    );
+
+    // A valid edit is written and decodes back unchanged.
+    app.set_entry_text(0, "Edited café text\nwith a new length".to_string());
+    app.save_changes();
+    assert!(app.error.is_none(), "{:?}", app.error);
+    assert!(!app.has_unsaved_changes());
+
+    let saved = std::fs::read(&path).unwrap();
+    let (reparsed, _info) = gta1fxt::parse(&saved).unwrap();
+    assert_eq!(reparsed.entries[0].key, "1001");
+    assert_eq!(
+        reparsed.entries[0].text,
+        "Edited café text\nwith a new length"
+    );
+    assert_eq!(reparsed.entries[1].text, "&Options");
+
+    // Both tabs render without panicking.
+    let ctx = egui::Context::default();
+    app.tab = Tab::Entries;
+    let _ = render(&ctx, egui::RawInput::default(), |ui| app.entries_tab(ui));
+    app.tab = Tab::Overview;
+    let _ = render(&ctx, egui::RawInput::default(), |ui| app.overview(ui));
+
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn unrecognized_files_report_the_supported_formats() {
+    let directory =
+        std::env::temp_dir().join(format!("gxt-viewer-unknown-test-{}", std::process::id()));
+    let path = directory.join("unknown.bin");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(&path, b"this is not a game text file").unwrap();
+
+    let mut app = App::new_inner(None, false);
+    app.load_path(path);
+    assert!(app.gxt.is_none());
+    let error = app.error.as_deref().expect("unknown file should error");
+    assert!(error.contains("GTA1"), "{error}");
+    assert!(error.contains("GTA2 GXT"), "{error}");
 
     std::fs::remove_dir_all(&directory).unwrap();
 }

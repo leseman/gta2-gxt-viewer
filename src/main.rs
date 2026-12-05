@@ -1,5 +1,5 @@
-//! A small, standalone viewer and optional editor for GTA2 text files, in both
-//! the PC `.gxt` format and the PlayStation `.fxt` format.
+//! A small, standalone viewer and optional editor for GTA text files: GTA2's PC
+//! `.gxt` format and PlayStation `.fxt` format, plus GTA1 and GTA London `.FXT`.
 //!
 //! The viewer loads a file chosen by the user, lists its keys and decoded
 //! strings, and shows GTA2's colour and accelerator markers. Editing is locked
@@ -9,6 +9,7 @@
 mod app;
 mod export;
 mod fxt;
+mod gta1fxt;
 mod gxt;
 mod storage;
 mod ui;
@@ -34,7 +35,7 @@ fn main() -> eframe::Result {
     };
 
     eframe::run_native(
-        "GTA2 GXT/FXT Viewer",
+        "GTA GXT/FXT Viewer",
         options,
         Box::new(move |_cc| Ok(Box::new(App::new(initial_path)))),
     )

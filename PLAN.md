@@ -101,6 +101,11 @@ Formatting markers:
       table and TKEY key order.
 - [x] FXT encoder unit tests plus a local byte-level check against all 13
       shipped PS1 language files (TKEY/CTRN/PHRZ unchanged, key mapping kept).
+- [x] GTA1 and GTA London `.FXT` support: inline `[name]` records, EFIGS
+      decode/encode, header unmasking, untouched-record preservation and footer
+      restoration. Japanese FXT files are detected and rejected for now.
+- [ ] Validate GTA1/GTA London editing against extracted shipped `.FXT` files.
+- [ ] Japanese GTA1 FXT support (three-byte Shift-JIS escape and `KANJI.IDX`).
 - [ ] README screenshots.
 - [x] Keyboard navigation in the entry list, with open/save/search shortcuts.
 - [x] GitHub publication: code-only, no game data, no built binaries.

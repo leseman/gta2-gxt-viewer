@@ -465,6 +465,8 @@ fn decode_entry(index: usize, offset: u32, raw: String) -> GxtEntry {
         raw_units,
         speaker,
         text: text.to_string(),
+        markup: true,
+        code_unit_bytes: 2,
     }
 }
 
@@ -772,6 +774,8 @@ pub(crate) fn build_fxt(strings: &[&str]) -> Vec<u8> {
                 raw_units: Vec::new(),
                 speaker,
                 text: text.to_string(),
+                markup: true,
+                code_unit_bytes: 2,
             }
         })
         .collect();

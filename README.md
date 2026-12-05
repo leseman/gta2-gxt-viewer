@@ -2,15 +2,16 @@
 
 [![ci](https://github.com/leseman/gta2-gxt-viewer/actions/workflows/ci.yml/badge.svg)](https://github.com/leseman/gta2-gxt-viewer/actions/workflows/ci.yml)
 
-A small, standalone viewer and editor for GTA2 `.gxt` and PlayStation `.fxt`
-game text files. It lists every key in a file, decodes the text with GTA2's own
-character table, and shows dialogue speaker codes and formatting markers.
-Editing is locked by default; the file is only written when you explicitly
-unlock editing and press **Save**.
+A small, standalone viewer and editor for GTA2 `.gxt`/PlayStation `.fxt` and
+GTA1/GTA London `.FXT` game text files. It lists every key in a file, decodes
+the text, and shows GTA2 dialogue speaker codes and formatting markers. Editing
+is locked by default; the file is only written when you explicitly unlock
+editing and press **Save**.
 
-> **No game data is included in this repository.** You must own a copy of GTA2
-> and point the viewer at your own `.gxt` file. The `.gitignore` deliberately
-> excludes `.gxt`, `.sty`, `.gmp`, `.scr`, audio, movie and other game assets.
+> **No game data is included in this repository.** You must own a copy of the
+> game and point the viewer at your own `.gxt`/`.fxt` file. The `.gitignore`
+> deliberately excludes `.gxt`, `.fxt`, `.sty`, `.gmp`, `.scr`, audio, movie and
+> other game assets.
 
 ## Features
 
@@ -37,8 +38,10 @@ unlock editing and press **Save**.
   the source when you press **Save**;
 - revert unsaved edits or warn before opening another file;
 - navigate entries with the keyboard and use common shortcuts;
-- open and edit PlayStation `.fxt` text files, rebuilding their phrase table
-  on save (see below);
+- open and edit GTA2 PlayStation `.fxt` text files, rebuilding their phrase
+  table on save (see below);
+- open and edit GTA1/GTA London `.FXT` files, preserving record names, untouched
+  records and the file footer (see below);
 - show a file overview and speaker counts side by side, including language,
   version, TKEY/TDAT block sizes and per-speaker counts.
 
@@ -153,9 +156,11 @@ be stored in the loaded format.
 
 Press **Save** to write the file. The save is validated first. For `.gxt`
 files, unmodified entries keep their original code units and changed strings
-are re-encoded with GTA2's character table. For `.fxt` files, the phrase table
-and bit streams are rebuilt while the character table and key order are
-preserved. In both cases the file is replaced through a uniquely created
+are re-encoded with GTA2's character table. For GTA2 `.fxt` files, the phrase
+table and bit streams are rebuilt while the character table and key order are
+preserved. For GTA1/GTA London `.FXT` files, only edited records are rewritten;
+record names, untouched records and the footer keep their original bytes. In
+every case the file is replaced through a uniquely created
 temporary file in the same directory, so a partial write cannot leave a
 half-written file and a pre-existing symlink cannot redirect the write.
 **Revert…** discards unsaved changes. Opening another file while edits are
@@ -259,6 +264,32 @@ markers keep their GXT meaning.
 
 The same resource limits as for GXT files apply, plus an integrity check:
 the decoded strings must match the TKEY offset table exactly.
+
+## GTA1 and GTA London FXT files
+
+GTA1 and GTA London use a `.FXT` extension too, but the format is unrelated to
+GTA2's PlayStation container. A GTA1 FXT file is a plain sequence of
+`[name]text` records, one per line, ending with an empty `[]` record. The record
+name is stored in the file, so entries keep their real names (`1001`, `MENU`,
+and so on) and are never renumbered.
+
+The text is Windows-1252 with a light obfuscation:
+
+- ordinary bytes are stored as `byte + 1`;
+- a line break is stored as `0x01`, and carriage returns are not stored;
+- accented bytes use a two-byte escape: `0x84` (GTA London style) or `0xC4`
+  (GTA1 style) followed by the character minus a fixed base;
+- the French `œ` is stored with the original `C3 9D` escape;
+- the first eight bytes are masked with a fixed linear-congruential key;
+- the file ends with the `[]` terminator and may carry a short trailing footer.
+
+The viewer recognises this format when a loaded file is neither a GTA2 GXT
+(`GBL…`) nor a GTA2 PS1 FXT (`TKEY…`). When saving, it re-encodes only the
+entries you edited, restores every other record's original encoded values,
+keeps the names in place, and writes the original footer back. Text that the
+EFIGS character set cannot represent, including `[` and control characters, is
+rejected with an error before anything is written. Japanese GTA1 files use a
+three-byte Shift-JIS escape and are not supported yet.
 
 ## Credits
 

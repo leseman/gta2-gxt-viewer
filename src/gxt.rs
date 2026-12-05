@@ -150,18 +150,23 @@ pub struct GxtEntry {
     pub speaker: Option<GxtSpeaker>,
     /// Decoded text, with the leading speaker code removed.
     pub text: String,
+    /// Whether GTA2's `#`/`&` formatting markers apply to this entry.
+    pub markup: bool,
+    /// Bytes per raw unit: 2 for UTF-16 container formats, 1 for GTA1 FXT.
+    pub code_unit_bytes: usize,
 }
 
 impl GxtEntry {
-    /// Number of bytes occupied by the code units, excluding the NUL
-    /// terminator.
+    /// Number of bytes occupied by the code units, excluding any terminator.
     pub fn byte_len(&self) -> usize {
-        self.raw_units.len() * 2
+        self.raw_units.len() * self.code_unit_bytes
     }
 
     /// Text with GTA2 formatting markers removed.
     pub fn plain_text(&self) -> String {
-        if self.key.eq_ignore_ascii_case("credits") {
+        if !self.markup {
+            self.text.clone()
+        } else if self.key.eq_ignore_ascii_case("credits") {
             strip_credits_markup(&self.text)
         } else {
             strip_markup(&self.text)
@@ -199,11 +204,12 @@ impl GxtEntry {
     /// Hex dump of the code units, for the raw view.
     pub fn hex_units(&self) -> String {
         let mut out = String::new();
+        let width = if self.code_unit_bytes == 1 { 2 } else { 4 };
         for (index, unit) in self.raw_units.iter().enumerate() {
             if index > 0 {
                 out.push(' ');
             }
-            out.push_str(&format!("{unit:04X}"));
+            out.push_str(&format!("{unit:0width$X}"));
         }
         out
     }
@@ -332,6 +338,8 @@ impl GxtFile {
                 raw_units,
                 speaker,
                 text,
+                markup: true,
+                code_unit_bytes: 2,
             });
         }
 

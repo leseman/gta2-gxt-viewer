@@ -2,10 +2,12 @@
 
 use crate::export::{self, ExportFormat};
 use crate::fxt;
+use crate::gta1fxt;
 use crate::gxt::{GxtFile, MAX_FILE_SIZE};
 use crate::storage::{read_file_limited, remember_last_path, restore_last_path, write_atomic};
 use eframe::egui;
 use fxt::FxtInfo;
+use gta1fxt::Gta1Info;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -19,7 +21,8 @@ pub(crate) enum Tab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SourceKind {
     Gxt,
-    Fxt,
+    PsxFxt,
+    Gta1Fxt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,8 +52,10 @@ pub(crate) struct App {
     pub(crate) file_size: usize,
     /// What kind of file `gxt` was parsed from.
     pub(crate) format: SourceKind,
-    /// Extra metadata when the file is a PS1 FXT file.
+    /// Extra metadata when the file is a GTA2 PS1 FXT file.
     pub(crate) fxt_info: Option<FxtInfo>,
+    /// Extra metadata when the file is a GTA1/GTA London FXT file.
+    pub(crate) gta1_info: Option<Gta1Info>,
     pub(crate) gxt: Option<GxtFile>,
     pub(crate) error: Option<String>,
     pub(crate) notice: Option<String>,
@@ -87,6 +92,7 @@ impl App {
             file_size: 0,
             format: SourceKind::Gxt,
             fxt_info: None,
+            gta1_info: None,
             gxt: None,
             error: None,
             notice: None,
@@ -129,6 +135,7 @@ impl App {
                 self.file_size = 0;
                 self.format = SourceKind::Gxt;
                 self.fxt_info = None;
+                self.gta1_info = None;
                 self.gxt = None;
                 self.filtered.clear();
                 self.loaded_path = Some(path);
@@ -138,43 +145,37 @@ impl App {
             }
         };
 
-        // FXT files start with the TKEY chunk, PC GXT files with GBL.
-        if !data.starts_with(b"TKEY") && !data.starts_with(b"GBL") {
-            self.file_size = data.len();
-            self.format = SourceKind::Gxt;
-            self.fxt_info = None;
-            self.gxt = None;
-            self.filtered.clear();
-            self.loaded_path = Some(path);
-            self.notice = None;
-            self.error = Some(
-                "Unrecognized file: expected a GTA2 GXT file (GBL…) or a PS1 FXT file (TKEY…)."
-                    .to_string(),
-            );
-            return;
-        }
+        // GTA2 PS1 FXT files start with the TKEY chunk, PC GXT files with GBL.
+        // Everything else is tried as the much simpler GTA1/GTA London format.
+        let gta1_looks_valid = gta1fxt::looks_like(&data);
+        let parsed = if data.starts_with(b"TKEY") {
+            fxt::parse(&data).map(|(gxt, info)| (gxt, Some(info), None, SourceKind::PsxFxt))
+        } else if data.starts_with(b"GBL") {
+            GxtFile::parse(&data).map(|gxt| (gxt, None, None, SourceKind::Gxt))
+        } else {
+            gta1fxt::parse(&data).map(|(gxt, info)| (gxt, None, Some(info), SourceKind::Gta1Fxt))
+        };
 
         self.file_size = data.len();
-        let parsed = if data.starts_with(b"TKEY") {
-            fxt::parse(&data).map(|(gxt, info)| (gxt, Some(info), SourceKind::Fxt))
-        } else {
-            GxtFile::parse(&data).map(|gxt| (gxt, None, SourceKind::Gxt))
-        };
         match parsed {
-            Ok((gxt, info, kind)) => {
+            Ok((gxt, fxt_info, gta1_info, kind)) => {
                 self.format = kind;
-                self.fxt_info = info;
-                self.notice = Some(if kind == SourceKind::Fxt {
-                    format!(
-                        "Loaded {} strings from the PS1 FXT file. Editing is locked.",
+                self.fxt_info = fxt_info;
+                self.gta1_info = gta1_info;
+                self.notice = Some(match kind {
+                    SourceKind::PsxFxt => format!(
+                        "Loaded {} strings from the GTA2 PS1 FXT file. Editing is locked.",
                         gxt.entries.len()
-                    )
-                } else {
-                    format!(
+                    ),
+                    SourceKind::Gta1Fxt => format!(
+                        "Loaded {} strings from the GTA1 FXT file. Editing is locked.",
+                        gxt.entries.len()
+                    ),
+                    SourceKind::Gxt => format!(
                         "Loaded {} entries ({} dialogue). Editing is locked.",
                         gxt.entries.len(),
                         gxt.dialogue_count()
-                    )
+                    ),
                 });
                 self.original_gxt = Some(gxt.clone());
                 self.gxt = Some(gxt);
@@ -188,11 +189,20 @@ impl App {
             Err(error) => {
                 self.format = SourceKind::Gxt;
                 self.fxt_info = None;
+                self.gta1_info = None;
                 self.gxt = None;
                 self.filtered.clear();
                 self.loaded_path = Some(path);
                 self.notice = None;
-                self.error = Some(error);
+                let looks_like_gta1 =
+                    gta1_looks_valid && !data.starts_with(b"TKEY") && !data.starts_with(b"GBL");
+                self.error = Some(if looks_like_gta1 {
+                    error
+                } else {
+                    "Unrecognized file: expected a GTA2 GXT file (GBL…), a GTA2 PS1 FXT \
+                     file (TKEY…), or a GTA1/GTA London FXT file."
+                        .to_string()
+                });
             }
         }
     }
@@ -357,9 +367,10 @@ impl App {
                     return;
                 }
             },
-            SourceKind::Fxt => {
+            SourceKind::PsxFxt => {
                 let Some(info) = self.fxt_info.as_ref() else {
-                    self.error = Some("The FXT layout is missing; reload the file.".to_string());
+                    self.error =
+                        Some("The PS1 FXT layout is missing; reload the file.".to_string());
                     self.notice = None;
                     return;
                 };
@@ -372,13 +383,32 @@ impl App {
                     }
                 }
             }
+            SourceKind::Gta1Fxt => {
+                let Some(info) = self.gta1_info.as_ref() else {
+                    self.error =
+                        Some("The GTA1 FXT layout is missing; reload the file.".to_string());
+                    self.notice = None;
+                    return;
+                };
+                match gta1fxt::encode(gxt, info, &self.dirty_entries) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        self.error = Some(format!("Could not encode the edited text: {error}"));
+                        self.notice = None;
+                        return;
+                    }
+                }
+            }
         };
 
         let reparsed = match self.format {
-            SourceKind::Gxt => GxtFile::parse(&bytes).map(|gxt| (gxt, None)),
-            SourceKind::Fxt => fxt::parse(&bytes).map(|(gxt, info)| (gxt, Some(info))),
+            SourceKind::Gxt => GxtFile::parse(&bytes).map(|gxt| (gxt, None, None)),
+            SourceKind::PsxFxt => fxt::parse(&bytes).map(|(gxt, info)| (gxt, Some(info), None)),
+            SourceKind::Gta1Fxt => {
+                gta1fxt::parse(&bytes).map(|(gxt, info)| (gxt, None, Some(info)))
+            }
         };
-        let (reparsed, new_info) = match reparsed {
+        let (reparsed, new_fxt_info, new_gta1_info) = match reparsed {
             Ok(reparsed) => reparsed,
             Err(error) => {
                 self.error = Some(format!("Could not validate the edited file: {error}"));
@@ -393,7 +423,8 @@ impl App {
                 self.file_size = bytes.len();
                 self.original_gxt = Some(reparsed.clone());
                 self.gxt = Some(reparsed);
-                self.fxt_info = new_info;
+                self.fxt_info = new_fxt_info;
+                self.gta1_info = new_gta1_info;
                 self.dirty_entries.clear();
                 self.error = None;
                 self.notice = Some(format!(
@@ -442,8 +473,8 @@ impl App {
 
     pub(crate) fn browse_for_file(&mut self) {
         let mut dialog = rfd::FileDialog::new()
-            .set_title("Open a GTA2 text file")
-            .add_filter("GTA2 text files", &["gxt", "fxt"])
+            .set_title("Open a GTA text file")
+            .add_filter("GTA text files", &["gxt", "fxt", "GXT", "FXT"])
             .add_filter("All files", &["*"]);
         if let Some(parent) = self.loaded_path.as_ref().and_then(|path| path.parent()) {
             dialog = dialog.set_directory(parent);

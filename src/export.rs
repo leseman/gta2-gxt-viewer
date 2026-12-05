@@ -202,6 +202,8 @@ mod tests {
                     raw_units: vec![0x0048, 0x0069],
                     speaker: Some(GxtSpeaker::new(0x2179)),
                     text: "#Hi, \"there\"\nnext".to_string(),
+                    markup: true,
+                    code_unit_bytes: 2,
                 },
                 GxtEntry {
                     key: "menu".to_string(),
@@ -210,6 +212,8 @@ mod tests {
                     raw_units: vec![0x0026, 0x004A],
                     speaker: None,
                     text: "&Join".to_string(),
+                    markup: true,
+                    code_unit_bytes: 2,
                 },
             ],
         }

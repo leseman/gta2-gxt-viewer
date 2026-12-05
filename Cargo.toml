@@ -2,7 +2,7 @@
 name = "gxt-viewer"
 version = "0.1.0"
 edition = "2021"
-description = "A small viewer and optional editor for GTA2 GXT game text files (PS1 FXT read-only)"
+description = "A small viewer and optional editor for GTA2 GXT/PS1 FXT and GTA1/GTA London FXT game text files"
 license = "MIT"
 publish = false
 

@@ -3,6 +3,7 @@
 use crate::app::{is_numeric_key, App, EntryFilter, SourceKind, Tab};
 use crate::export::ExportFormat;
 use crate::fxt;
+use crate::gta1fxt;
 use crate::gxt::{self, styled_runs, GxtEntry};
 use crate::storage::{backup_dir, backup_file, format_bytes};
 use eframe::egui::{self, Color32, FontId, RichText, Stroke};
@@ -35,8 +36,8 @@ impl App {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(
-                    "Editing writes directly to the loaded .gxt file. Mistakes can make \
-                     the file unreadable or stop the game from loading it.",
+                    "Editing writes directly to the loaded .gxt or .fxt file. Mistakes can \
+                     make the file unreadable or stop the game from loading it.",
                 )
                 .strong(),
             );
@@ -134,7 +135,9 @@ impl App {
                 "This will restore the original text for {count} changed {}.",
                 if count == 1 { "entry" } else { "entries" }
             ));
-            ui.label("The .gxt file itself has not been written, so this cannot be undone.");
+            ui.label(
+                "The .gxt or .fxt file itself has not been written, so this cannot be undone.",
+            );
             ui.add_space(10.0);
             ui.separator();
             ui.horizontal(|ui| {
@@ -288,13 +291,14 @@ impl App {
 
                 if let Some(path) = &self.loaded_path {
                     ui.separator();
-                    let format_label = if self.format == SourceKind::Fxt {
-                        "PS1 FXT".to_string()
-                    } else {
-                        self.gxt
+                    let format_label = match self.format {
+                        SourceKind::PsxFxt => "GTA2 PS1 FXT".to_string(),
+                        SourceKind::Gta1Fxt => "GTA1 FXT".to_string(),
+                        SourceKind::Gxt => self
+                            .gxt
                             .as_ref()
                             .map(|gxt| format!("GBL{} v{}", gxt.language.code(), gxt.version))
-                            .unwrap_or_else(|| "not parsed".to_string())
+                            .unwrap_or_else(|| "not parsed".to_string()),
                     };
                     ui.label(format!(
                         "{}  •  {}  •  {}",
@@ -511,16 +515,20 @@ impl App {
         });
 
         ui.horizontal_wrapped(|ui| {
-            let offset_label = if self.format == SourceKind::Fxt {
-                "Text offset"
-            } else {
+            let offset_label = if self.format == SourceKind::Gxt {
                 "TDAT offset"
+            } else {
+                "Text offset"
             };
             ui.label(format!("{offset_label} 0x{:X}", entry.offset));
             ui.separator();
-            ui.label(format!("{} code units", entry.raw_units.len()));
-            ui.separator();
-            ui.label(format!("{} bytes", entry.byte_len()));
+            if entry.code_unit_bytes == 1 {
+                ui.label(format!("{} encoded bytes", entry.byte_len()));
+            } else {
+                ui.label(format!("{} code units", entry.raw_units.len()));
+                ui.separator();
+                ui.label(format!("{} bytes", entry.byte_len()));
+            }
             ui.separator();
             ui.label(if entry.speaker.is_some() {
                 "Dialogue line"
@@ -539,8 +547,12 @@ impl App {
                 ui.ctx().copy_text(entry.key.clone());
                 self.notice = Some("Copied the key.".to_string());
             }
-            ui.checkbox(&mut self.show_markers, "Show formatting markers");
-            let hint = if is_credits_key(&entry.key) {
+            if entry.markup {
+                ui.checkbox(&mut self.show_markers, "Show formatting markers");
+            }
+            let hint = if !entry.markup {
+                "GTA1 text; # and & are ordinary characters"
+            } else if is_credits_key(&entry.key) {
                 "#W/#B/#C/#G = colours   * = line break"
             } else {
                 "# = highlight toggle   & = menu accelerator"
@@ -563,6 +575,7 @@ impl App {
                     ui.visuals().text_color(),
                     ui.visuals().hyperlink_color,
                     is_credits_key(&entry.key),
+                    entry.markup,
                 );
                 ui.add(egui::Label::new(job).selectable(true).wrap());
             }
@@ -578,14 +591,18 @@ impl App {
                 }
             });
         } else {
-            let is_fxt = self.format == SourceKind::Fxt;
             ui.label(RichText::new("Edit text").strong());
+            let hint = if entry.markup {
+                "GTA2 text; # and & markers are kept as typed"
+            } else {
+                "GTA1 text; # and & are ordinary characters"
+            };
             let response = ui.add(
                 egui::TextEdit::multiline(&mut entry.text)
                     .font(egui::TextStyle::Monospace)
                     .desired_rows(4)
                     .desired_width(f32::INFINITY)
-                    .hint_text("GTA2 text; # and & markers are kept as typed"),
+                    .hint_text(hint),
             );
             if response.changed() {
                 self.set_entry_text(self.selected, entry.text.clone());
@@ -595,17 +612,23 @@ impl App {
                 self.ensure_selection();
             }
 
-            let validation = if is_fxt {
-                fxt::entry_units(&entry).map(|_| ())
-            } else {
-                gxt::encode_text(&entry.text).map(|_| ())
+            let validation = match self.format {
+                SourceKind::PsxFxt => fxt::entry_units(&entry).map(|_| ()),
+                SourceKind::Gta1Fxt => gta1fxt::validate_text(&entry.text),
+                SourceKind::Gxt => gxt::encode_text(&entry.text).map(|_| ()),
             };
             match validation {
                 Ok(()) => {
-                    let hint = if is_fxt {
-                        "FXT words are separated by single spaces; markers are stored literally."
-                    } else {
-                        "Formatting markers are stored literally. Newlines are allowed."
+                    let hint = match self.format {
+                        SourceKind::PsxFxt => {
+                            "FXT words are separated by single spaces; markers are stored literally."
+                        }
+                        SourceKind::Gta1Fxt => {
+                            "Text is stored as Windows-1252 bytes; newlines are allowed."
+                        }
+                        SourceKind::Gxt => {
+                            "Formatting markers are stored literally. Newlines are allowed."
+                        }
                     };
                     ui.label(RichText::new(hint).small().weak());
                 }
@@ -616,11 +639,16 @@ impl App {
         }
 
         ui.add_space(8.0);
-        egui::CollapsingHeader::new("Raw code units")
+        let raw_title = if entry.code_unit_bytes == 1 {
+            "Raw encoded bytes"
+        } else {
+            "Raw code units"
+        };
+        egui::CollapsingHeader::new(raw_title)
             .default_open(false)
             .show(ui, |ui| {
                 if entry.raw_units.is_empty() {
-                    ui.label(RichText::new("(no code units)").italics().weak());
+                    ui.label(RichText::new("(none)").italics().weak());
                 } else {
                     ui.add(
                         egui::Label::new(RichText::new(entry.hex_units()).monospace().size(12.0))
@@ -637,7 +665,6 @@ impl App {
             return;
         };
 
-        let is_fxt = self.format == SourceKind::Fxt;
         let numeric = gxt
             .entries
             .iter()
@@ -668,18 +695,26 @@ impl App {
                         .on_hover_text(&path);
                     ui.end_row();
 
-                    if is_fxt {
-                        ui.label("Format");
-                        ui.monospace("PS1 FXT");
-                        ui.end_row();
-                    } else {
-                        ui.label("Language");
-                        ui.monospace(&language);
-                        ui.end_row();
+                    match self.format {
+                        SourceKind::PsxFxt => {
+                            ui.label("Format");
+                            ui.monospace("GTA2 PS1 FXT");
+                            ui.end_row();
+                        }
+                        SourceKind::Gta1Fxt => {
+                            ui.label("Format");
+                            ui.monospace("GTA1 FXT");
+                            ui.end_row();
+                        }
+                        SourceKind::Gxt => {
+                            ui.label("Language");
+                            ui.monospace(&language);
+                            ui.end_row();
 
-                        ui.label("Version");
-                        ui.monospace(gxt.version.to_string());
-                        ui.end_row();
+                            ui.label("Version");
+                            ui.monospace(gxt.version.to_string());
+                            ui.end_row();
+                        }
                     }
 
                     ui.label("File size");
@@ -690,59 +725,82 @@ impl App {
                     ui.monospace(gxt.entries.len().to_string());
                     ui.end_row();
 
-                    ui.label("Dialogue lines");
-                    ui.monospace(gxt.dialogue_count().to_string());
-                    ui.end_row();
+                    if self.format != SourceKind::Gta1Fxt {
+                        ui.label("Dialogue lines");
+                        ui.monospace(gxt.dialogue_count().to_string());
+                        ui.end_row();
+                    }
 
-                    if is_fxt {
-                        let info = self
-                            .fxt_info
-                            .as_ref()
-                            .expect("FXT info present for FXT files");
-                        ui.label("Phrases");
-                        ui.monospace(info.phrase_count.to_string());
-                        ui.end_row();
+                    match self.format {
+                        SourceKind::PsxFxt => {
+                            let info = self
+                                .fxt_info
+                                .as_ref()
+                                .expect("PS1 FXT info present for PS1 FXT files");
+                            ui.label("Phrases");
+                            ui.monospace(info.phrase_count.to_string());
+                            ui.end_row();
 
-                        ui.label("Characters (CTRN)");
-                        ui.monospace(info.char_count.to_string());
-                        ui.end_row();
+                            ui.label("Characters (CTRN)");
+                            ui.monospace(info.char_count.to_string());
+                            ui.end_row();
 
-                        ui.label("Symbol widths");
-                        ui.monospace(format!(
-                            "{} bits/character, {} bits/phrase",
-                            info.phrase_bits, info.string_bits
-                        ));
-                        ui.end_row();
-                    } else {
-                        ui.label("Numeric keys");
-                        ui.monospace(numeric.to_string());
-                        ui.end_row();
+                            ui.label("Symbol widths");
+                            ui.monospace(format!(
+                                "{} bits/character, {} bits/phrase",
+                                info.phrase_bits, info.string_bits
+                            ));
+                            ui.end_row();
+                        }
+                        SourceKind::Gta1Fxt => {
+                            ui.label("Numeric keys");
+                            ui.monospace(numeric.to_string());
+                            ui.end_row();
 
-                        ui.label("Named keys");
-                        ui.monospace(named.to_string());
-                        ui.end_row();
+                            ui.label("Named keys");
+                            ui.monospace(named.to_string());
+                            ui.end_row();
+                        }
+                        SourceKind::Gxt => {
+                            ui.label("Numeric keys");
+                            ui.monospace(numeric.to_string());
+                            ui.end_row();
 
-                        ui.label("TKEY block");
-                        ui.monospace(format!(
-                            "0x{:X}, {}",
-                            gxt.tkey_offset,
-                            format_bytes(gxt.tkey_size)
-                        ));
-                        ui.end_row();
+                            ui.label("Named keys");
+                            ui.monospace(named.to_string());
+                            ui.end_row();
 
-                        ui.label("TDAT block");
-                        ui.monospace(format!(
-                            "0x{:X}, {}",
-                            gxt.tdat_offset,
-                            format_bytes(gxt.tdat_size)
-                        ));
-                        ui.end_row();
+                            ui.label("TKEY block");
+                            ui.monospace(format!(
+                                "0x{:X}, {}",
+                                gxt.tkey_offset,
+                                format_bytes(gxt.tkey_size)
+                            ));
+                            ui.end_row();
+
+                            ui.label("TDAT block");
+                            ui.monospace(format!(
+                                "0x{:X}, {}",
+                                gxt.tdat_offset,
+                                format_bytes(gxt.tdat_size)
+                            ));
+                            ui.end_row();
+                        }
                     }
                 });
 
-            columns[1].heading("Speakers");
+            columns[1].heading(if self.format == SourceKind::Gta1Fxt {
+                "Notes"
+            } else {
+                "Speakers"
+            });
             columns[1].add_space(4.0);
-            if speakers.is_empty() {
+            if self.format == SourceKind::Gta1Fxt {
+                columns[1].label(
+                    "GTA1 FXT files name every record with an inline [key] and do not \
+                     store dialogue speaker codes.",
+                );
+            } else if speakers.is_empty() {
                 columns[1].label("No dialogue speaker codes were found in this file.");
             } else {
                 egui::Grid::new("speaker-table")
@@ -766,55 +824,79 @@ impl App {
         ui.separator();
         ui.heading("Format notes");
         ui.add_space(4.0);
-        if is_fxt {
-            ui.label(
-                "This is a PS1 FXT file: the text is stored as a compressed phrase \
-                 table. Each string is a list of phrases joined by single spaces, \
-                 and the phrases are stored alphabetically in the PHRZ chunk. TKEY \
-                 holds byte offsets into the decompressed text, one per string, in \
-                 key order; the key names themselves live in the game code and are \
-                 not stored in the file, so entries are numbered by position here. \
-                 A leading lowercase letter (k, l, m, n, r, s, y, z) names the \
-                 faction speaking the line. Saving rebuilds the phrase table and \
-                 keeps every key pointing at its original string slot.",
-            );
-        } else {
-            ui.label(
-                "Keys are stored alphabetically. TDAT offsets are relative to the first \
-                 byte after the TDAT header. Text uses GTA2's own character table, so \
-                 accented EFIGS characters and gang speaker codes are decoded explicitly.",
-            );
+        match self.format {
+            SourceKind::PsxFxt => {
+                ui.label(
+                    "This is a GTA2 PS1 FXT file: the text is stored as a compressed \
+                     phrase table. Each string is a list of phrases joined by single \
+                     spaces, and the phrases are stored alphabetically in the PHRZ \
+                     chunk. TKEY holds byte offsets into the decompressed text, one per \
+                     string, in key order; the key names themselves live in the game \
+                     code and are not stored in the file, so entries are numbered by \
+                     position here. A leading lowercase letter (k, l, m, n, r, s, y, z) \
+                     names the faction speaking the line. Saving rebuilds the phrase \
+                     table and keeps every key pointing at its original string slot.",
+                );
+            }
+            SourceKind::Gta1Fxt => {
+                ui.label(
+                    "This is a GTA1 or GTA London FXT file. The file is a sequence of \
+                     [name]text records, one per line, ending with an empty [] record. \
+                     Names are stored inline and unchanged when the file is saved. Text \
+                     is stored as Windows-1252 bytes with a light obfuscation: each byte \
+                     is shifted and the first eight bytes are masked with a fixed key. \
+                     Accented letters use a two-byte escape, and newlines are stored as \
+                     0x01. Saving rewrites the edited records and keeps every other \
+                     record's original bytes and the file's footer.",
+                );
+            }
+            SourceKind::Gxt => {
+                ui.label(
+                    "Keys are stored alphabetically. TDAT offsets are relative to the \
+                     first byte after the TDAT header. Text uses GTA2's own character \
+                     table, so accented EFIGS characters and gang speaker codes are \
+                     decoded explicitly.",
+                );
+            }
         }
         ui.add_space(4.0);
-        ui.label(RichText::new("Text markers").strong());
-        egui::Grid::new("format-markers")
-            .num_columns(2)
-            .spacing([12.0, 3.0])
-            .show(ui, |ui| {
-                ui.monospace("*");
-                ui.label("line break (credits screen only)");
-                ui.end_row();
+        if self.format == SourceKind::Gta1Fxt {
+            ui.label(
+                "GTA1 text does not use GTA2's # highlight or & accelerator markers; \
+                 those characters are stored and shown literally. Game control codes \
+                 such as ~ and %s are left untouched.",
+            );
+        } else {
+            ui.label(RichText::new("Text markers").strong());
+            egui::Grid::new("format-markers")
+                .num_columns(2)
+                .spacing([12.0, 3.0])
+                .show(ui, |ui| {
+                    ui.monospace("*");
+                    ui.label("line break (credits screen only)");
+                    ui.end_row();
 
-                ui.monospace("#W  #B  #C  #G");
-                ui.label("credits colours: white, blue, cyan and green");
-                ui.end_row();
+                    ui.monospace("#W  #B  #C  #G");
+                    ui.label("credits colours: white, blue, cyan and green");
+                    ui.end_row();
 
-                ui.monospace("#");
-                ui.label("toggles the light-blue highlight in mission and menu text");
-                ui.end_row();
+                    ui.monospace("#");
+                    ui.label("toggles the light-blue highlight in mission and menu text");
+                    ui.end_row();
 
-                ui.monospace("&");
-                ui.label("marks the next character as a keyboard accelerator in menus");
-                ui.end_row();
+                    ui.monospace("&");
+                    ui.label("marks the next character as a keyboard accelerator in menus");
+                    ui.end_row();
 
-                ui.monospace("@  _  {  |");
-                ui.label("stored in GTA2's table as the glyphs ™  °  ❤  ◯");
-                ui.end_row();
-            });
+                    ui.monospace("@  _  {  |");
+                    ui.label("stored in GTA2's table as the glyphs ™  °  ❤  ◯");
+                    ui.end_row();
+                });
+        }
         ui.add_space(4.0);
         ui.label(
-            "Editing is locked by default. Unlocking asks for a backup, and the .gxt \
-             file is only written when you press Save.",
+            "Editing is locked by default. Unlocking asks for a backup, and the source \
+             .gxt or .fxt file is only written when you press Save.",
         );
     }
 }
@@ -988,9 +1070,23 @@ pub(crate) fn text_job(
     text_colour: Color32,
     highlight_colour: Color32,
     credits: bool,
+    markup: bool,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = max_width;
+
+    if !markup {
+        job.append(
+            text,
+            0.0,
+            egui::TextFormat {
+                font_id: FontId::proportional(17.0),
+                color: text_colour,
+                ..Default::default()
+            },
+        );
+        return job;
+    }
 
     if show_markers {
         job.append(

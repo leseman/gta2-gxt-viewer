@@ -6,10 +6,12 @@
 //! a backup. It never contains or downloads game data.
 
 mod export;
+mod fxt;
 mod gxt;
 
 use eframe::egui::{self, Color32, FontId, RichText, Stroke};
 use export::ExportFormat;
+use fxt::FxtInfo;
 use gxt::{styled_runs, GxtEntry, GxtFile, MAX_FILE_SIZE};
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
@@ -34,7 +36,7 @@ fn main() -> eframe::Result {
     };
 
     eframe::run_native(
-        "GTA2 GXT Viewer",
+        "GTA2 GXT/FXT Viewer",
         options,
         Box::new(move |_cc| Ok(Box::new(App::new(initial_path)))),
     )
@@ -44,6 +46,16 @@ fn main() -> eframe::Result {
 enum Tab {
     Entries,
     Overview,
+}
+
+/// Which container format the loaded file came from.
+///
+/// The PS1 `.fxt` format is read-only: it stores its text as a compressed
+/// phrase table that cannot be rebuilt from the decoded strings alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceKind {
+    Gxt,
+    Fxt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +83,10 @@ struct App {
     path_field: String,
     loaded_path: Option<PathBuf>,
     file_size: usize,
+    /// What kind of file `gxt` was parsed from.
+    format: SourceKind,
+    /// Extra metadata when the file is a PS1 FXT file.
+    fxt_info: Option<FxtInfo>,
     gxt: Option<GxtFile>,
     error: Option<String>,
     notice: Option<String>,
@@ -101,6 +117,8 @@ impl App {
             path_field: String::new(),
             loaded_path: None,
             file_size: 0,
+            format: SourceKind::Gxt,
+            fxt_info: None,
             gxt: None,
             error: None,
             notice: None,
@@ -141,6 +159,8 @@ impl App {
             Ok(data) => data,
             Err(error) => {
                 self.file_size = 0;
+                self.format = SourceKind::Gxt;
+                self.fxt_info = None;
                 self.gxt = None;
                 self.filtered.clear();
                 self.loaded_path = Some(path);
@@ -150,14 +170,44 @@ impl App {
             }
         };
 
+        // FXT files start with the TKEY chunk, PC GXT files with GBL.
+        if !data.starts_with(b"TKEY") && !data.starts_with(b"GBL") {
+            self.file_size = data.len();
+            self.format = SourceKind::Gxt;
+            self.fxt_info = None;
+            self.gxt = None;
+            self.filtered.clear();
+            self.loaded_path = Some(path);
+            self.notice = None;
+            self.error = Some(
+                "Unrecognized file: expected a GTA2 GXT file (GBL…) or a PS1 FXT file (TKEY…)."
+                    .to_string(),
+            );
+            return;
+        }
+
         self.file_size = data.len();
-        match GxtFile::parse(&data) {
-            Ok(gxt) => {
-                self.notice = Some(format!(
-                    "Loaded {} entries ({} dialogue). Editing is locked.",
-                    gxt.entries.len(),
-                    gxt.dialogue_count()
-                ));
+        let parsed = if data.starts_with(b"TKEY") {
+            fxt::parse(&data).map(|(gxt, info)| (gxt, Some(info), SourceKind::Fxt))
+        } else {
+            GxtFile::parse(&data).map(|gxt| (gxt, None, SourceKind::Gxt))
+        };
+        match parsed {
+            Ok((gxt, info, kind)) => {
+                self.format = kind;
+                self.fxt_info = info;
+                self.notice = Some(if kind == SourceKind::Fxt {
+                    format!(
+                        "Loaded {} strings from the PS1 FXT file. FXT files are read-only.",
+                        gxt.entries.len()
+                    )
+                } else {
+                    format!(
+                        "Loaded {} entries ({} dialogue). Editing is locked.",
+                        gxt.entries.len(),
+                        gxt.dialogue_count()
+                    )
+                });
                 self.original_gxt = Some(gxt.clone());
                 self.gxt = Some(gxt);
                 self.error = None;
@@ -168,6 +218,8 @@ impl App {
                 self.loaded_path = Some(path);
             }
             Err(error) => {
+                self.format = SourceKind::Gxt;
+                self.fxt_info = None;
                 self.gxt = None;
                 self.filtered.clear();
                 self.loaded_path = Some(path);
@@ -314,6 +366,14 @@ impl App {
             self.error = Some("Load a .gxt file before saving.".to_string());
             return;
         };
+        if self.format == SourceKind::Fxt {
+            self.error = Some(
+                "PS1 FXT files are read-only in this viewer; their compressed \
+                 phrase table cannot be rebuilt from the decoded text."
+                    .to_string(),
+            );
+            return;
+        }
         if self.locked {
             self.error = Some("Unlock editing before saving changes.".to_string());
             return;
@@ -400,8 +460,8 @@ impl App {
 
     fn browse_for_file(&mut self) {
         let mut dialog = rfd::FileDialog::new()
-            .set_title("Open a GTA2 GXT file")
-            .add_filter("GTA2 GXT files", &["gxt"])
+            .set_title("Open a GTA2 text file")
+            .add_filter("GTA2 text files", &["gxt", "fxt"])
             .add_filter("All files", &["*"]);
         if let Some(parent) = self.loaded_path.as_ref().and_then(|path| path.parent()) {
             dialog = dialog.set_directory(parent);
@@ -601,7 +661,7 @@ impl App {
 
     fn export_file(&mut self, format: ExportFormat) {
         let Some(gxt) = self.gxt.clone() else {
-            self.error = Some("Load a .gxt file before exporting.".to_string());
+            self.error = Some("Load a .gxt or .fxt file before exporting.".to_string());
             return;
         };
 
@@ -698,10 +758,10 @@ impl App {
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(5.0);
             ui.horizontal(|ui| {
-                ui.label("GXT file");
+                ui.label("File");
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.path_field)
-                        .hint_text("Path to e.gxt or another .gxt file")
+                        .hint_text("Path to a .gxt or .fxt file (e.g. data/e.gxt)")
                         .desired_width((ui.available_width() - 180.0).max(220.0)),
                 );
                 let entered =
@@ -728,7 +788,14 @@ impl App {
                 });
 
                 ui.separator();
-                if self.locked {
+                if self.format == SourceKind::Fxt {
+                    ui.label(RichText::new("🔒 Read-only (PS1 FXT)").weak())
+                        .on_hover_text(
+                            "The PS1 FXT format stores its text as a compressed phrase \
+                             table that this viewer cannot rebuild, so these files are \
+                             read-only.",
+                        );
+                } else if self.locked {
                     ui.label(RichText::new("🔒 Editing locked").weak());
                     if ui.button("Unlock editing…").clicked() {
                         unlock_requested = true;
@@ -773,16 +840,21 @@ impl App {
 
                 if let Some(path) = &self.loaded_path {
                     ui.separator();
+                    let format_label = if self.format == SourceKind::Fxt {
+                        "PS1 FXT".to_string()
+                    } else {
+                        self.gxt
+                            .as_ref()
+                            .map(|gxt| format!("GBL{} v{}", gxt.language.code(), gxt.version))
+                            .unwrap_or_else(|| "not parsed".to_string())
+                    };
                     ui.label(format!(
                         "{}  •  {}  •  {}",
                         path.file_name()
                             .map(|name| name.to_string_lossy().into_owned())
                             .unwrap_or_else(|| path.display().to_string()),
                         format_bytes(self.file_size),
-                        self.gxt
-                            .as_ref()
-                            .map(|gxt| format!("GBL{} v{}", gxt.language.code(), gxt.version))
-                            .unwrap_or_else(|| "not parsed".to_string()),
+                        format_label,
                     ));
                 }
             });
@@ -817,7 +889,7 @@ impl App {
         } else if load_requested {
             let path = self.path_field.trim().to_string();
             if path.is_empty() {
-                self.error = Some("Enter the path to a .gxt file.".to_string());
+                self.error = Some("Enter the path to a .gxt or .fxt file.".to_string());
             } else {
                 self.request_load_path(PathBuf::from(path));
             }
@@ -869,7 +941,7 @@ impl App {
         ui.separator();
 
         if self.gxt.is_none() {
-            ui.label("Load a .gxt file to browse its entries.");
+            ui.label("Load a .gxt or .fxt file to browse its entries.");
             return;
         }
 
@@ -991,7 +1063,12 @@ impl App {
         });
 
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("TDAT offset 0x{:X}", entry.offset));
+            let offset_label = if self.format == SourceKind::Fxt {
+                "Text offset"
+            } else {
+                "TDAT offset"
+            };
+            ui.label(format!("{offset_label} 0x{:X}", entry.offset));
             ui.separator();
             ui.label(format!("{} code units", entry.raw_units.len()));
             ui.separator();
@@ -1044,7 +1121,15 @@ impl App {
         });
 
         ui.add_space(8.0);
-        if self.locked {
+        if self.format == SourceKind::Fxt {
+            ui.label(
+                RichText::new(
+                    "🔒 This PS1 FXT file is read-only: its compressed phrase table \
+                     cannot be rebuilt from the decoded text.",
+                )
+                .weak(),
+            );
+        } else if self.locked {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("🔒 Editing is locked.").weak());
                 if ui.button("Unlock editing…").clicked() {
@@ -1107,6 +1192,7 @@ impl App {
             return;
         };
 
+        let is_fxt = self.format == SourceKind::Fxt;
         let numeric = gxt
             .entries
             .iter()
@@ -1137,13 +1223,19 @@ impl App {
                         .on_hover_text(&path);
                     ui.end_row();
 
-                    ui.label("Language");
-                    ui.monospace(&language);
-                    ui.end_row();
+                    if is_fxt {
+                        ui.label("Format");
+                        ui.monospace("PS1 FXT (read-only)");
+                        ui.end_row();
+                    } else {
+                        ui.label("Language");
+                        ui.monospace(&language);
+                        ui.end_row();
 
-                    ui.label("Version");
-                    ui.monospace(gxt.version.to_string());
-                    ui.end_row();
+                        ui.label("Version");
+                        ui.monospace(gxt.version.to_string());
+                        ui.end_row();
+                    }
 
                     ui.label("File size");
                     ui.monospace(&file_size);
@@ -1157,29 +1249,50 @@ impl App {
                     ui.monospace(gxt.dialogue_count().to_string());
                     ui.end_row();
 
-                    ui.label("Numeric keys");
-                    ui.monospace(numeric.to_string());
-                    ui.end_row();
+                    if is_fxt {
+                        let info = self
+                            .fxt_info
+                            .as_ref()
+                            .expect("FXT info present for FXT files");
+                        ui.label("Phrases");
+                        ui.monospace(info.phrase_count.to_string());
+                        ui.end_row();
 
-                    ui.label("Named keys");
-                    ui.monospace(named.to_string());
-                    ui.end_row();
+                        ui.label("Characters (CTRN)");
+                        ui.monospace(info.char_count.to_string());
+                        ui.end_row();
 
-                    ui.label("TKEY block");
-                    ui.monospace(format!(
-                        "0x{:X}, {}",
-                        gxt.tkey_offset,
-                        format_bytes(gxt.tkey_size)
-                    ));
-                    ui.end_row();
+                        ui.label("Symbol widths");
+                        ui.monospace(format!(
+                            "{} bits/character, {} bits/phrase",
+                            info.phrase_bits, info.string_bits
+                        ));
+                        ui.end_row();
+                    } else {
+                        ui.label("Numeric keys");
+                        ui.monospace(numeric.to_string());
+                        ui.end_row();
 
-                    ui.label("TDAT block");
-                    ui.monospace(format!(
-                        "0x{:X}, {}",
-                        gxt.tdat_offset,
-                        format_bytes(gxt.tdat_size)
-                    ));
-                    ui.end_row();
+                        ui.label("Named keys");
+                        ui.monospace(named.to_string());
+                        ui.end_row();
+
+                        ui.label("TKEY block");
+                        ui.monospace(format!(
+                            "0x{:X}, {}",
+                            gxt.tkey_offset,
+                            format_bytes(gxt.tkey_size)
+                        ));
+                        ui.end_row();
+
+                        ui.label("TDAT block");
+                        ui.monospace(format!(
+                            "0x{:X}, {}",
+                            gxt.tdat_offset,
+                            format_bytes(gxt.tdat_size)
+                        ));
+                        ui.end_row();
+                    }
                 });
 
             columns[1].heading("Speakers");
@@ -1208,11 +1321,24 @@ impl App {
         ui.separator();
         ui.heading("Format notes");
         ui.add_space(4.0);
-        ui.label(
-            "Keys are stored alphabetically. TDAT offsets are relative to the first \
-             byte after the TDAT header. Text uses GTA2's own character table, so \
-             accented EFIGS characters and gang speaker codes are decoded explicitly.",
-        );
+        if is_fxt {
+            ui.label(
+                "This is a PS1 FXT file: the text is stored as a compressed phrase \
+                 table. Each string is a list of phrases joined by single spaces, \
+                 and the phrases are stored alphabetically in the PHRZ chunk. TKEY \
+                 holds byte offsets into the decompressed text, one per string, in \
+                 key order; the key names themselves live in the game code and are \
+                 not stored in the file, so entries are numbered by position here. \
+                 A leading lowercase letter (k, l, m, n, r, s, y, z) names the \
+                 faction speaking the line. FXT files are read-only in this viewer.",
+            );
+        } else {
+            ui.label(
+                "Keys are stored alphabetically. TDAT offsets are relative to the first \
+                 byte after the TDAT header. Text uses GTA2's own character table, so \
+                 accented EFIGS characters and gang speaker codes are decoded explicitly.",
+            );
+        }
         ui.add_space(4.0);
         ui.label(RichText::new("Text markers").strong());
         egui::Grid::new("format-markers")
@@ -1284,7 +1410,7 @@ const SPEAKER_COLOUR: Color32 = Color32::from_rgb(245, 190, 95);
 fn empty_state(ui: &mut egui::Ui) {
     ui.heading("No file loaded");
     ui.add_space(8.0);
-    ui.label("Open a .gxt file with the field above, or drag one onto this window.");
+    ui.label("Open a .gxt or .fxt file with the field above, or drag one onto this window.");
     ui.add_space(8.0);
     ui.monospace("cargo run --release -- \"/path/to/GTA2/data/e.gxt\"");
 }
@@ -1962,6 +2088,82 @@ mod ui_tests {
         assert_eq!(reparsed.entries[2].text, "&Join");
 
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn fxt_files_open_read_only_and_render() {
+        let directory =
+            std::env::temp_dir().join(format!("gxt-viewer-fxt-test-{}", std::process::id()));
+        let path = directory.join("example.fxt");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            &path,
+            fxt::build_fxt(&[
+                "zWhat happened, Gecko?",
+                "Use the #Flamethrower# to kill #30 people#!",
+            ]),
+        )
+        .unwrap();
+
+        let mut app = App::new_inner(None, false);
+        app.load_path(path.clone());
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(app.format, SourceKind::Fxt);
+        assert!(app.fxt_info.is_some());
+        assert!(app.locked);
+        let gxt = app.gxt.as_ref().expect("FXT file should be loaded");
+        assert_eq!(gxt.entries.len(), 2);
+        assert_eq!(gxt.entries[0].text, "What happened, Gecko?");
+        assert_eq!(gxt.entries[0].speaker, Some(gxt::GxtSpeaker::new(0x217A)));
+        assert_eq!(gxt.entries[1].key, "0001");
+
+        // Saving must refuse, and unlocking must never be offered.
+        app.save_changes();
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("read-only")),
+            "{:?}",
+            app.error
+        );
+        assert!(app.locked);
+
+        // Both tabs render without panicking.
+        let ctx = egui::Context::default();
+        app.tab = Tab::Entries;
+        let _ = render(&ctx, egui::RawInput::default(), |ui| app.entries_tab(ui));
+        app.tab = Tab::Overview;
+        let _ = render(&ctx, egui::RawInput::default(), |ui| app.overview(ui));
+
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn fxt_entries_are_searchable_and_exportable() {
+        let data = fxt::build_fxt(&[
+            "kYour clumsiness has cut the job short.",
+            "RACE OVER!",
+            "TIME OUT!",
+        ]);
+        let (gxt, _info) = fxt::parse(&data).unwrap();
+
+        let mut app = App::new_inner(None, false);
+        app.loaded_path = Some(PathBuf::from("example.fxt"));
+        app.gxt = Some(gxt);
+        app.recompute_filter();
+        assert_eq!(app.filtered.len(), 3);
+
+        app.query = "race".to_string();
+        app.recompute_filter();
+        assert_eq!(app.filtered, vec![1]);
+
+        let csv = export::export(
+            app.gxt.as_ref().unwrap(),
+            app.loaded_path.as_deref(),
+            ExportFormat::Csv,
+        );
+        assert!(csv.contains("0000,"), "{csv:?}");
+        assert!(csv.contains("Your clumsiness"), "{csv:?}");
     }
 
     #[test]

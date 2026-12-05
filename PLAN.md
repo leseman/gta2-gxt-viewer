@@ -96,14 +96,17 @@ Formatting markers:
 - [x] CSV formula neutralization on export.
 - [x] Parser limits for file, entry, string and total text size.
 - [x] Exclusively created temporary files for atomic saves.
+- [x] Read-only support for the PS1 `.fxt` text format (phrase-dictionary
+      decoder, speaker prefixes, export).
 - [ ] README screenshots.
 - [x] Keyboard navigation in the entry list, with open/save/search shortcuts.
 - [x] GitHub publication: code-only, no game data, no built binaries.
 
 ## Data policy and `.gitignore`
 
-The following are ignored: `/data/`, `/backups/`, `*.gxt`, `*.sty`, `*.gmp`,
-`*.scr`, `*.sdt`, `*.raw`, `*.wav`, `*.bik`, plus `/target/` and editor state.
+The following are ignored: `/data/`, `/backups/`, `*.gxt`, `*.fxt`, `*.sty`,
+`*.gmp`, `*.scr`, `*.sdt`, `*.raw`, `*.wav`, `*.bik`, plus `/target/` and
+editor state.
 
 Never commit a file from a GTA2 installation. The viewer reads the user's own
 file from an arbitrary path.

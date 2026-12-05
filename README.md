@@ -6,7 +6,7 @@ A small, standalone viewer and editor for GTA2 `.gxt` game text files.
 It lists every key in a file, decodes the text with GTA2's own character table,
 and shows dialogue speaker codes and formatting markers. Editing is locked by
 default; the file is only written when you explicitly unlock editing and press
-**Save**.
+**Save**. PlayStation `.fxt` text files can be opened read-only.
 
 > **No game data is included in this repository.** You must own a copy of GTA2
 > and point the viewer at your own `.gxt` file. The `.gitignore` deliberately
@@ -14,8 +14,8 @@ default; the file is only written when you explicitly unlock editing and press
 
 ## Features
 
-- load a `.gxt` file from the command line, a path field, a native file
-  browser, or drag-and-drop;
+- load a `.gxt` or `.fxt` file from the command line, a path field, a native
+  file browser, or drag-and-drop;
 - reopen the last successfully loaded file automatically;
 - list all entries with virtualised scrolling, so large files such as
   stay responsive;
@@ -37,6 +37,7 @@ default; the file is only written when you explicitly unlock editing and press
   the source when you press **Save**;
 - revert unsaved edits or warn before opening another file;
 - navigate entries with the keyboard and use common shortcuts;
+- open PlayStation `.fxt` text files read-only (see below);
 - show a file overview and speaker counts side by side, including language,
   version, TKEY/TDAT block sizes and per-speaker counts.
 
@@ -206,6 +207,43 @@ The parser itself only reads the file. Saving is a separate, explicit step:
 the serializer keeps each unmodified entry's original code units, rebuilds the
 TDAT block so edited strings can change length, and writes fresh offsets for
 every entry. Unmodified keys are preserved byte-for-byte.
+
+## PS1 FXT files (read-only)
+
+The PlayStation release of GTA2 stores its game text in `.FXT` files
+(`BIL.FXT`, `STE.FXT`, `WIL.FXT`, `GENERIC.FXT` and the bonus-stage files).
+They are text files, but in a completely different container from the PC
+format: the whole text is compressed with a two-level phrase dictionary. The
+viewer decodes them and shows the strings, but they are **read-only** — the
+compressed phrase table cannot be rebuilt from the decoded text, so editing
+and saving are disabled for FXT files.
+
+The layout, reverse-engineered from the shipped files (all integers
+little-endian, chunks tiled back to back):
+
+```text
+"TKEY" + u32 byte size + u32 byte offsets, in key order (the key names are
+                          not stored in the file)
+"CTRN" + u32 byte size + u16 code units; index 0 is the terminator
+"PHRZ" + u32 bits per symbol + u32 phrase count + MSB-first bitstream of
+          CTRN indices; symbol 0 terminates a phrase. Phrase 0 is empty and
+          the phrases are stored alphabetically.
+"STRN" + u32 bits per symbol + u32 string count + MSB-first bitstream of
+          phrase indices; symbol 0 terminates a string. A string is the
+          phrases it references, joined with single spaces.
+```
+
+TKEY holds byte offsets into the decompressed text (2 bytes per code unit,
+NUL-terminated), one per string in key order. Because the key names live in
+the game code rather than in the file, the viewer numbers entries by position
+(`0000`, `0001`, …). A leading lowercase letter from `k l m n r s y z` names
+the faction speaking the line (`k` Krishna, `l` Loony, `m` Kovski, `n`
+Neutral, `r` Redneck, `s` Scientist, `y` Yakuza, `z` Zaibatsu) and is shown
+as the speaker, matching the PC format's `0x216x` speaker codes. `#` and `&`
+markers keep their GXT meaning.
+
+The same resource limits as for GXT files apply, plus an integrity check:
+the decoded strings must match the TKEY offset table exactly.
 
 ## Credits
 

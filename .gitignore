@@ -11,6 +11,8 @@
 /data/
 *.gxt
 *.GXT
+*.fxt
+*.FXT
 *.sty
 *.STY
 *.gmp

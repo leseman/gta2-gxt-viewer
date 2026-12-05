@@ -104,6 +104,8 @@ Formatting markers:
 - [x] GTA1 and GTA London `.FXT` support: inline `[name]` records, EFIGS
       decode/encode, header unmasking, untouched-record preservation and footer
       restoration. Japanese FXT files are detected and rejected for now.
+- [x] Bundled Noto Sans JP as a fallback for proportional and monospace text,
+      so Japanese GTA2 text and editor input render without system fonts.
 - [ ] Validate GTA1/GTA London editing against extracted shipped `.FXT` files.
 - [ ] Japanese GTA1 FXT support (three-byte Shift-JIS escape and `KANJI.IDX`).
 - [ ] README screenshots.

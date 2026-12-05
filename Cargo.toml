@@ -10,5 +10,8 @@ publish = false
 eframe = "0.38"
 rfd = "0.18"
 
+[dev-dependencies]
+ttf-parser = "0.25"
+
 [profile.release]
 opt-level = 2

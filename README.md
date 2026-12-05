@@ -42,6 +42,8 @@ editing and press **Save**.
   table on save (see below);
 - open and edit GTA1/GTA London `.FXT` files, preserving record names, untouched
   records and the file footer (see below);
+- render Japanese text with a bundled Noto Sans JP fallback, including inside
+  the monospace editor;
 - show a file overview and speaker counts side by side, including language,
   version, TKEY/TDAT block sizes and per-speaker counts.
 
@@ -291,6 +293,18 @@ EFIGS character set cannot represent, including `[` and control characters, is
 rejected with an error before anything is written. Japanese GTA1 files use a
 three-byte Shift-JIS escape and are not supported yet.
 
+## Japanese text rendering
+
+egui's built-in fonts contain no CJK glyphs, so the app bundles Noto Sans JP
+(Regular) and registers it as a fallback for both proportional and monospace
+text. Japanese text in GTA2 `.gxt` files and Shift-JIS text typed into the
+editor therefore render correctly on every platform, even where no Japanese
+system fonts are installed. The editor uses monospace text, which is why the
+fallback is added to both families.
+
+The font adds about 4.5 MB to the binary. It is licensed under the SIL Open Font
+License 1.1; the license text is in `assets/LICENSE-NotoSansJP.txt`.
+
 ## Credits
 
 The GXT parser was developed for research and preservation purposes. It handles
@@ -305,3 +319,6 @@ Games or DMA Design.
 ## License
 
 MIT. See `LICENSE`.
+
+The bundled Noto Sans JP font is licensed under the SIL Open Font License 1.1;
+see `assets/LICENSE-NotoSansJP.txt`.

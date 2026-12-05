@@ -19,6 +19,34 @@ mod ui_tests;
 use app::App;
 use eframe::egui;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Bundled Japanese font, so Japanese text renders the same on every platform.
+///
+/// Noto Sans JP is licensed under the SIL Open Font License 1.1; see
+/// `assets/LICENSE-NotoSansJP.txt`.
+const NOTO_SANS_JP: &[u8] = include_bytes!("../assets/NotoSansJP-Regular.otf");
+
+/// Add Noto Sans JP as a fallback for both proportional and monospace text.
+///
+/// The editor and the entry list use monospace text, so both families need the
+/// CJK fallback. The font is appended (not prepended) so the existing Latin
+/// appearance is unchanged.
+fn configure_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "noto_sans_jp".to_owned(),
+        Arc::new(egui::FontData::from_static(NOTO_SANS_JP)),
+    );
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .push("noto_sans_jp".to_owned());
+    }
+    ctx.set_fonts(fonts);
+}
 
 fn main() -> eframe::Result {
     let initial_path = std::env::args_os().nth(1).map(PathBuf::from);
@@ -37,6 +65,45 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "GTA GXT/FXT Viewer",
         options,
-        Box::new(move |_cc| Ok(Box::new(App::new(initial_path)))),
+        Box::new(move |cc| {
+            configure_fonts(&cc.egui_ctx);
+            Ok(Box::new(App::new(initial_path)))
+        }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NOTO_SANS_JP;
+    use eframe::egui;
+
+    #[test]
+    fn bundled_japanese_font_covers_shift_jis_text() {
+        let face = ttf_parser::Face::parse(NOTO_SANS_JP, 0)
+            .expect("the bundled Noto Sans JP font should parse");
+
+        for ch in ['あ', 'ア', '漢', '。', '１', 'Ａ', 'ｱ', '～'] {
+            assert!(
+                face.glyph_index(ch).is_some(),
+                "the bundled Noto Sans JP font is missing a glyph for {ch:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bundled_japanese_font_lays_out_cjk_text() {
+        let ctx = egui::Context::default();
+        super::configure_fonts(&ctx);
+
+        let galley = ctx.fonts_mut(|fonts| {
+            fonts.layout_no_wrap(
+                "日本語".to_owned(),
+                egui::FontId::monospace(14.0),
+                egui::Color32::WHITE,
+            )
+        });
+
+        assert_eq!(galley.text(), "日本語");
+        assert!(galley.size().x > 0.0);
+    }
 }

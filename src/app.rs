@@ -1,0 +1,531 @@
+//! Application state: loading, editing, filtering and saving.
+
+use crate::export::{self, ExportFormat};
+use crate::fxt;
+use crate::gxt::{GxtFile, MAX_FILE_SIZE};
+use crate::storage::{read_file_limited, remember_last_path, restore_last_path, write_atomic};
+use eframe::egui;
+use fxt::FxtInfo;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tab {
+    Entries,
+    Overview,
+}
+
+/// Which container format the loaded file came from.
+///
+/// The PS1 `.fxt` format is read-only: it stores its text as a compressed
+/// phrase table that cannot be rebuilt from the decoded strings alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceKind {
+    Gxt,
+    Fxt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryFilter {
+    All,
+    Dialogue,
+    Numeric,
+    Named,
+}
+
+impl EntryFilter {
+    pub(crate) const ALL: [Self; 4] = [Self::All, Self::Dialogue, Self::Numeric, Self::Named];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Dialogue => "Dialogue",
+            Self::Numeric => "Numeric keys",
+            Self::Named => "Named keys",
+        }
+    }
+}
+
+pub(crate) struct App {
+    pub(crate) path_field: String,
+    pub(crate) loaded_path: Option<PathBuf>,
+    pub(crate) file_size: usize,
+    /// What kind of file `gxt` was parsed from.
+    pub(crate) format: SourceKind,
+    /// Extra metadata when the file is a PS1 FXT file.
+    pub(crate) fxt_info: Option<FxtInfo>,
+    pub(crate) gxt: Option<GxtFile>,
+    pub(crate) error: Option<String>,
+    pub(crate) notice: Option<String>,
+    pub(crate) tab: Tab,
+    pub(crate) query: String,
+    pub(crate) filter: EntryFilter,
+    pub(crate) filtered: Vec<usize>,
+    pub(crate) selected: usize,
+    pub(crate) show_markers: bool,
+    pub(crate) locked: bool,
+    pub(crate) original_gxt: Option<GxtFile>,
+    pub(crate) dirty_entries: BTreeSet<usize>,
+    pub(crate) show_unlock_warning: bool,
+    pub(crate) unlock_error: Option<String>,
+    pub(crate) show_revert_warning: bool,
+    pub(crate) pending_load: Option<PathBuf>,
+    pub(crate) scroll_to_selected: bool,
+    pub(crate) focus_search: bool,
+}
+
+pub(crate) fn is_numeric_key(key: &str) -> bool {
+    !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+impl App {
+    pub(crate) fn new(initial_path: Option<PathBuf>) -> Self {
+        Self::new_inner(initial_path, true)
+    }
+
+    pub(crate) fn new_inner(initial_path: Option<PathBuf>, restore_last: bool) -> Self {
+        let mut app = Self {
+            path_field: String::new(),
+            loaded_path: None,
+            file_size: 0,
+            format: SourceKind::Gxt,
+            fxt_info: None,
+            gxt: None,
+            error: None,
+            notice: None,
+            tab: Tab::Entries,
+            query: String::new(),
+            filter: EntryFilter::All,
+            filtered: Vec::new(),
+            selected: 0,
+            show_markers: false,
+            locked: true,
+            original_gxt: None,
+            dirty_entries: BTreeSet::new(),
+            show_unlock_warning: false,
+            unlock_error: None,
+            show_revert_warning: false,
+            pending_load: None,
+            scroll_to_selected: false,
+            focus_search: false,
+        };
+
+        let restored = restore_last.then(restore_last_path).flatten();
+        let default_path = PathBuf::from("data/e.gxt");
+        let path = initial_path
+            .or(restored)
+            .or_else(|| default_path.exists().then_some(default_path));
+        if let Some(path) = path {
+            app.load_path(path);
+        }
+        app
+    }
+
+    pub(crate) fn load_path(&mut self, path: PathBuf) {
+        let display_path = path.display().to_string();
+        self.path_field = display_path.clone();
+        self.reset_editing_state();
+
+        let data = match read_file_limited(&path, MAX_FILE_SIZE) {
+            Ok(data) => data,
+            Err(error) => {
+                self.file_size = 0;
+                self.format = SourceKind::Gxt;
+                self.fxt_info = None;
+                self.gxt = None;
+                self.filtered.clear();
+                self.loaded_path = Some(path);
+                self.notice = None;
+                self.error = Some(error);
+                return;
+            }
+        };
+
+        // FXT files start with the TKEY chunk, PC GXT files with GBL.
+        if !data.starts_with(b"TKEY") && !data.starts_with(b"GBL") {
+            self.file_size = data.len();
+            self.format = SourceKind::Gxt;
+            self.fxt_info = None;
+            self.gxt = None;
+            self.filtered.clear();
+            self.loaded_path = Some(path);
+            self.notice = None;
+            self.error = Some(
+                "Unrecognized file: expected a GTA2 GXT file (GBL…) or a PS1 FXT file (TKEY…)."
+                    .to_string(),
+            );
+            return;
+        }
+
+        self.file_size = data.len();
+        let parsed = if data.starts_with(b"TKEY") {
+            fxt::parse(&data).map(|(gxt, info)| (gxt, Some(info), SourceKind::Fxt))
+        } else {
+            GxtFile::parse(&data).map(|gxt| (gxt, None, SourceKind::Gxt))
+        };
+        match parsed {
+            Ok((gxt, info, kind)) => {
+                self.format = kind;
+                self.fxt_info = info;
+                self.notice = Some(if kind == SourceKind::Fxt {
+                    format!(
+                        "Loaded {} strings from the PS1 FXT file. FXT files are read-only.",
+                        gxt.entries.len()
+                    )
+                } else {
+                    format!(
+                        "Loaded {} entries ({} dialogue). Editing is locked.",
+                        gxt.entries.len(),
+                        gxt.dialogue_count()
+                    )
+                });
+                self.original_gxt = Some(gxt.clone());
+                self.gxt = Some(gxt);
+                self.error = None;
+                self.selected = 0;
+                self.recompute_filter();
+                self.ensure_selection();
+                remember_last_path(&path);
+                self.loaded_path = Some(path);
+            }
+            Err(error) => {
+                self.format = SourceKind::Gxt;
+                self.fxt_info = None;
+                self.gxt = None;
+                self.filtered.clear();
+                self.loaded_path = Some(path);
+                self.notice = None;
+                self.error = Some(error);
+            }
+        }
+    }
+
+    pub(crate) fn reset_editing_state(&mut self) {
+        self.locked = true;
+        self.original_gxt = None;
+        self.dirty_entries.clear();
+        self.show_unlock_warning = false;
+        self.unlock_error = None;
+        self.show_revert_warning = false;
+        self.pending_load = None;
+        self.scroll_to_selected = false;
+        self.focus_search = false;
+    }
+
+    pub(crate) fn request_load_path(&mut self, path: PathBuf) {
+        if self.dirty_entries.is_empty() {
+            self.load_path(path);
+        } else {
+            self.pending_load = Some(path);
+        }
+    }
+
+    pub(crate) fn has_unsaved_changes(&self) -> bool {
+        !self.dirty_entries.is_empty()
+    }
+
+    pub(crate) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.show_unlock_warning || self.show_revert_warning || self.pending_load.is_some() {
+            return;
+        }
+
+        let open = ctx.input_mut(|input| {
+            input.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::O,
+            ))
+        });
+        if open {
+            self.browse_for_file();
+            return;
+        }
+
+        let save = ctx.input_mut(|input| {
+            input.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::S,
+            ))
+        });
+        if save {
+            if !self.locked && self.has_unsaved_changes() {
+                self.save_changes();
+            }
+            return;
+        }
+
+        let find = ctx.input_mut(|input| {
+            input.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::F,
+            ))
+        });
+        if find {
+            self.tab = Tab::Entries;
+            self.focus_search = true;
+            return;
+        }
+
+        if self.tab != Tab::Entries || ctx.egui_wants_keyboard_input() {
+            return;
+        }
+
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+            self.move_selection(1);
+        } else if ctx
+            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+        {
+            self.move_selection(-1);
+        } else if ctx
+            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::PageDown))
+        {
+            self.move_selection(10);
+        } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::PageUp))
+        {
+            self.move_selection(-10);
+        } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Home)) {
+            self.select_filtered_position(0);
+        } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::End)) {
+            self.select_filtered_position(self.filtered.len().saturating_sub(1));
+        }
+    }
+
+    pub(crate) fn move_selection(&mut self, delta: isize) {
+        if self.filtered.is_empty() {
+            return;
+        }
+        let position = self
+            .filtered
+            .iter()
+            .position(|&index| index == self.selected)
+            .unwrap_or(0);
+        let target = position as isize + delta;
+        let last = self.filtered.len() as isize - 1;
+        self.select_filtered_position(target.clamp(0, last) as usize);
+    }
+
+    pub(crate) fn select_filtered_position(&mut self, position: usize) {
+        let Some(&index) = self.filtered.get(position) else {
+            return;
+        };
+        if index != self.selected {
+            self.selected = index;
+            self.scroll_to_selected = true;
+        }
+    }
+
+    pub(crate) fn set_entry_text(&mut self, index: usize, text: String) {
+        let changed_from_original = self
+            .original_gxt
+            .as_ref()
+            .and_then(|original| original.entries.get(index))
+            .map(|original| original.text != text)
+            .unwrap_or(true);
+
+        if let Some(entry) = self.gxt.as_mut().and_then(|gxt| gxt.entries.get_mut(index)) {
+            entry.text = text;
+        }
+
+        if changed_from_original {
+            self.dirty_entries.insert(index);
+        } else {
+            self.dirty_entries.remove(&index);
+        }
+    }
+
+    pub(crate) fn save_changes(&mut self) {
+        let Some(path) = self.loaded_path.clone() else {
+            self.error = Some("Load a .gxt file before saving.".to_string());
+            return;
+        };
+        if self.format == SourceKind::Fxt {
+            self.error = Some(
+                "PS1 FXT files are read-only in this viewer; their compressed \
+                 phrase table cannot be rebuilt from the decoded text."
+                    .to_string(),
+            );
+            return;
+        }
+        if self.locked {
+            self.error = Some("Unlock editing before saving changes.".to_string());
+            return;
+        }
+        if self.dirty_entries.is_empty() {
+            self.notice = Some("There are no changes to save.".to_string());
+            return;
+        }
+
+        let Some(gxt) = self.gxt.as_ref() else {
+            self.error = Some("Load a .gxt file before saving.".to_string());
+            return;
+        };
+
+        let bytes = match gxt.to_bytes(&self.dirty_entries) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.error = Some(format!("Could not encode the edited text: {error}"));
+                self.notice = None;
+                return;
+            }
+        };
+
+        let reparsed = match GxtFile::parse(&bytes) {
+            Ok(gxt) => gxt,
+            Err(error) => {
+                self.error = Some(format!("Could not validate the edited file: {error}"));
+                self.notice = None;
+                return;
+            }
+        };
+
+        match write_atomic(&path, &bytes) {
+            Ok(()) => {
+                let changed = self.dirty_entries.len();
+                self.file_size = bytes.len();
+                self.original_gxt = Some(reparsed.clone());
+                self.gxt = Some(reparsed);
+                self.dirty_entries.clear();
+                self.error = None;
+                self.notice = Some(format!(
+                    "Saved {changed} changed {} to {}.",
+                    if changed == 1 { "entry" } else { "entries" },
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string())
+                ));
+                self.recompute_filter();
+                self.ensure_selection();
+            }
+            Err(error) => {
+                self.error = Some(format!("Could not save {}: {error}", path.display()));
+                self.notice = None;
+            }
+        }
+    }
+
+    pub(crate) fn revert_changes(&mut self) {
+        let Some(original) = self.original_gxt.as_ref() else {
+            return;
+        };
+        let Some(gxt) = self.gxt.as_mut() else {
+            return;
+        };
+
+        for index in &self.dirty_entries {
+            if let (Some(entry), Some(original_entry)) =
+                (gxt.entries.get_mut(*index), original.entries.get(*index))
+            {
+                entry.text = original_entry.text.clone();
+            }
+        }
+
+        let count = self.dirty_entries.len();
+        self.dirty_entries.clear();
+        self.notice = Some(format!(
+            "Discarded {count} unsaved {}.",
+            if count == 1 { "edit" } else { "edits" }
+        ));
+        self.error = None;
+        self.recompute_filter();
+        self.ensure_selection();
+    }
+
+    pub(crate) fn browse_for_file(&mut self) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Open a GTA2 text file")
+            .add_filter("GTA2 text files", &["gxt", "fxt"])
+            .add_filter("All files", &["*"]);
+        if let Some(parent) = self.loaded_path.as_ref().and_then(|path| path.parent()) {
+            dialog = dialog.set_directory(parent);
+        }
+        if let Some(path) = dialog.pick_file() {
+            self.request_load_path(path);
+        }
+    }
+
+    pub(crate) fn export_file(&mut self, format: ExportFormat) {
+        let Some(gxt) = self.gxt.clone() else {
+            self.error = Some("Load a .gxt or .fxt file before exporting.".to_string());
+            return;
+        };
+
+        let file_stem = self
+            .loaded_path
+            .as_deref()
+            .and_then(|path| path.file_stem())
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("gxt-export");
+
+        let default_name = format!("{file_stem}.{}", format.extension());
+
+        let mut dialog = rfd::FileDialog::new()
+            .set_title(match format {
+                ExportFormat::Text => "Export as plain text",
+                ExportFormat::Csv => "Export as CSV",
+            })
+            .add_filter(format.filter_name(), &[format.extension()])
+            .set_file_name(default_name);
+        if let Some(parent) = self.loaded_path.as_ref().and_then(|path| path.parent()) {
+            dialog = dialog.set_directory(parent);
+        }
+
+        if let Some(path) = dialog.save_file() {
+            let content = export::export(&gxt, self.loaded_path.as_deref(), format);
+            match std::fs::write(&path, content) {
+                Ok(()) => {
+                    self.notice = Some(format!(
+                        "Exported {} entries to {}.",
+                        gxt.entries.len(),
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string())
+                    ));
+                    self.error = None;
+                }
+                Err(error) => {
+                    self.error = Some(format!("Could not write {}: {error}", path.display()));
+                    self.notice = None;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn recompute_filter(&mut self) {
+        let Some(gxt) = &self.gxt else {
+            self.filtered.clear();
+            return;
+        };
+
+        let query = self.query.trim().to_lowercase();
+        self.filtered = gxt
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                let matches_filter = match self.filter {
+                    EntryFilter::All => true,
+                    EntryFilter::Dialogue => entry.speaker.is_some(),
+                    EntryFilter::Numeric => is_numeric_key(&entry.key),
+                    EntryFilter::Named => !is_numeric_key(&entry.key),
+                };
+                if !matches_filter {
+                    return false;
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                entry.key.to_lowercase().contains(&query)
+                    || entry.plain_text().to_lowercase().contains(&query)
+            })
+            .map(|(index, _)| index)
+            .collect();
+    }
+
+    pub(crate) fn ensure_selection(&mut self) {
+        if self.filtered.is_empty() {
+            return;
+        }
+        if !self.filtered.contains(&self.selected) {
+            self.selected = self.filtered[0];
+        }
+    }
+}

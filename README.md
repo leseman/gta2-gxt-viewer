@@ -41,7 +41,8 @@ editing and press **Save**.
 - open and edit GTA2 PlayStation `.fxt` text files, rebuilding their phrase
   table on save (see below);
 - open and edit GTA1/GTA London `.FXT` files, preserving record names, untouched
-  records and the file footer (see below);
+  records and the file footer (see below), including the Japanese release's
+  Shift-JIS text;
 - render Japanese text with a bundled Noto Sans JP fallback, including inside
   the monospace editor;
 - show a file overview and speaker counts side by side, including language,
@@ -290,8 +291,22 @@ The viewer recognises this format when a loaded file is neither a GTA2 GXT
 entries you edited, restores every other record's original encoded values,
 keeps the names in place, and writes the original footer back. Text that the
 EFIGS character set cannot represent, including `[` and control characters, is
-rejected with an error before anything is written. Japanese GTA1 files use a
-three-byte Shift-JIS escape and are not supported yet.
+rejected with an error before anything is written.
+
+Japanese GTA1 files use the same record layout, but the text is Shift-JIS:
+
+- every kanji or kana becomes the three bytes `0xEz _b0_ _b1_`, a compact
+  encoding of the character's Shift-JIS code;
+- the decoded bytes are Windows-31J (Shift-JIS with the Windows extensions),
+  and the viewer converts them to Unicode for display and editing;
+- on save, edited records are converted back to Shift-JIS and re-escaped;
+- characters that would break the game's record parsing (such as `\` and `¥`,
+  which Shift-JIS stores as the byte before `[`) or that have no Shift-JIS
+  code are rejected with an error before anything is written.
+
+Because a Shift-JIS trail byte can equal `[` or `]`, record boundaries are only
+recognised where a decoded character begins, mirroring how the game reads the
+escape stream.
 
 ## Japanese text rendering
 

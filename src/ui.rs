@@ -3,7 +3,7 @@
 use crate::app::{is_numeric_key, App, EntryFilter, SourceKind, Tab};
 use crate::export::ExportFormat;
 use crate::fxt;
-use crate::gta1fxt;
+use crate::gta1fxt::{self, Gta1Info};
 use crate::gxt::{self, styled_runs, GxtEntry};
 use crate::storage::{backup_dir, backup_file, format_bytes};
 use eframe::egui::{self, Color32, FontId, RichText, Stroke};
@@ -614,7 +614,10 @@ impl App {
 
             let validation = match self.format {
                 SourceKind::PsxFxt => fxt::entry_units(&entry).map(|_| ()),
-                SourceKind::Gta1Fxt => gta1fxt::validate_text(&entry.text),
+                SourceKind::Gta1Fxt => gta1fxt::validate_text(
+                    &entry.text,
+                    self.gta1_info.as_ref().is_some_and(Gta1Info::is_japanese),
+                ),
                 SourceKind::Gxt => gxt::encode_text(&entry.text).map(|_| ()),
             };
             match validation {

@@ -103,11 +103,16 @@ Formatting markers:
       shipped PS1 language files (TKEY/CTRN/PHRZ unchanged, key mapping kept).
 - [x] GTA1 and GTA London `.FXT` support: inline `[name]` records, EFIGS
       decode/encode, header unmasking, untouched-record preservation and footer
-      restoration. Japanese FXT files are detected and rejected for now.
+      restoration.
+- [x] Japanese GTA1 `.FXT` support: three-byte Shift-JIS escapes decoded to
+      Windows-31J, character-boundary record scanning, re-encoding on save,
+      and rejection of text the format cannot store. Verified byte-for-byte
+      against the shipped `GTA1-JAPANESE.FXT`.
 - [x] Bundled Noto Sans JP as a fallback for proportional and monospace text,
       so Japanese GTA2 text and editor input render without system fonts.
 - [ ] Validate GTA1/GTA London editing against extracted shipped `.FXT` files.
-- [ ] Japanese GTA1 FXT support (three-byte Shift-JIS escape and `KANJI.IDX`).
+- [ ] Japanese GTA2: inspect the Japanese release's `j.gxt` and its `kanji.dat`
+      font data, and decide how the viewer should handle them.
 - [ ] README screenshots.
 - [x] Keyboard navigation in the entry list, with open/save/search shortcuts.
 - [x] GitHub publication: code-only, no game data, no built binaries.

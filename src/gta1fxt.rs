@@ -10,13 +10,23 @@
 //!   or `0xC4` (GTA1 style) followed by the character minus a fixed base;
 //! * `0xC3` escapes a byte that the game font cannot display (the original
 //!   French file uses it for `oe`);
+//! * Japanese characters become three bytes `0xEz _b0_ _b1_`, encoding the
+//!   character's Shift-JIS code (see below);
+//! * `0x00` escapes two bytes that the game font cannot display;
 //! * the first eight bytes are additionally masked with a fixed LCG key;
 //! * the file ends with the `[]` terminator.
 //!
-//! This module supports the EFIGS (Western European) encoding. Japanese files
-//! use a three-byte Shift-JIS escape and are rejected with a clear error.
+//! The Japanese escape decodes to `Shift-JIS = 0x?FFE - 0x40*(0xFF-b0) -
+//! (0xFF-b1)`, where `?` is the low nibble of the prefix byte, and encodes
+//! again with `prefix = 0xE0 + ((Shift-JIS & 0xF000) + 0x1000 | 0xFFE) >> 12`.
+//! A Japanese file's decoded byte stream is Shift-JIS (Windows-31J); an EFIGS
+//! file's is Windows-1252.
+//!
+//! Because a Shift-JIS trail byte can equal `[` or `]`, record boundaries are
+//! only recognised at the start of a decoded character.
 
 use crate::gxt::{GxtEntry, GxtFile, GxtLanguage, MAX_FILE_SIZE};
+use encoding_rs::SHIFT_JIS;
 use std::collections::BTreeSet;
 
 /// Largest number of records accepted in a GTA1 FXT file.
@@ -52,6 +62,15 @@ pub struct Gta1Info {
     footer_values: Vec<u16>,
     /// Which extended-character prefix the file uses for accented letters.
     extended_prefix: u8,
+    /// Whether the decoded text is Shift-JIS (Japanese) instead of CP1252.
+    japanese: bool,
+}
+
+impl Gta1Info {
+    /// True when the file's text is Shift-JIS encoded Japanese.
+    pub(crate) fn is_japanese(&self) -> bool {
+        self.japanese
+    }
 }
 
 /// True when the last two unmasked values are the `[]` terminator.
@@ -72,8 +91,9 @@ pub fn looks_like(data: &[u8]) -> bool {
 /// Parse a GTA1 FXT file and synthesize an in-memory [`GxtFile`] for it.
 ///
 /// Each `[name]text` record becomes an entry whose key is `name` and whose
-/// text is the decoded EFIGS string. [`Gta1Info`] records the layout needed by
-/// [`encode`] to write the file back.
+/// text is the decoded string (Windows-1252 for EFIGS files, Shift-JIS for
+/// Japanese ones). [`Gta1Info`] records the layout needed by [`encode`] to
+/// write the file back.
 pub fn parse(data: &[u8]) -> Result<(GxtFile, Gta1Info), String> {
     if data.len() < 2 {
         return Err(format!(
@@ -93,6 +113,8 @@ pub fn parse(data: &[u8]) -> Result<(GxtFile, Gta1Info), String> {
     let decoded = decode_values(&values)?;
     let bytes = decoded.bytes;
     let spans = decoded.spans;
+    let starts = decoded.starts;
+    let japanese = decoded.japanese;
 
     let mut entries = Vec::new();
     let mut key_values = Vec::new();
@@ -109,9 +131,12 @@ pub fn parse(data: &[u8]) -> Result<(GxtFile, Gta1Info), String> {
             ));
         }
 
+        // A Shift-JIS trail byte can equal `]`, so only a byte that starts a
+        // decoded character can close the record name.
         let close = bytes[position + 1..]
             .iter()
-            .position(|&byte| byte == b']')
+            .zip(&starts[position + 1..])
+            .position(|(&byte, &first)| first && byte == b']')
             .map(|offset| position + 1 + offset)
             .ok_or_else(|| format!("The record at byte {position} has no closing ] character."))?;
         let key_bytes = &bytes[position + 1..close];
@@ -134,20 +159,23 @@ pub fn parse(data: &[u8]) -> Result<(GxtFile, Gta1Info), String> {
             return Err(format!("The file has more than {MAX_ENTRIES} records."));
         }
 
+        // Likewise, only a character-starting `[` begins the next record.
         let next = bytes[close + 1..]
             .iter()
-            .position(|&byte| byte == b'[')
+            .zip(&starts[close + 1..])
+            .position(|(&byte, &first)| first && byte == b'[')
             .map(|offset| close + 1 + offset)
             .ok_or_else(|| "The file has no [] terminator record.".to_string())?;
 
         // The newline immediately before the next name is the record
         // separator, not part of the text.
-        let (text_end, separator_values) = if next > close + 1 && bytes[next - 1] == b'\n' {
-            let span = spans[next - 1];
-            (next - 1, values[span.0..span.1].to_vec())
-        } else {
-            (next, Vec::new())
-        };
+        let (text_end, separator_values) =
+            if next > close + 1 && bytes[next - 1] == b'\n' && starts[next - 1] {
+                let span = spans[next - 1];
+                (next - 1, values[span.0..span.1].to_vec())
+            } else {
+                (next, Vec::new())
+            };
 
         let text_bytes = &bytes[close + 1..text_end];
         if text_bytes.len() > MAX_STRING_BYTES {
@@ -164,7 +192,7 @@ pub fn parse(data: &[u8]) -> Result<(GxtFile, Gta1Info), String> {
         }
 
         let key = decode_cp1252(key_bytes);
-        let text = decode_cp1252(text_bytes);
+        let text = decode_text(text_bytes, japanese);
 
         let mut raw_key = [0u8; 8];
         let raw_key_len = key_bytes.len().min(raw_key.len());
@@ -197,7 +225,11 @@ pub fn parse(data: &[u8]) -> Result<(GxtFile, Gta1Info), String> {
     }
 
     let file = GxtFile {
-        language: GxtLanguage::Other('?'),
+        language: if japanese {
+            GxtLanguage::Japanese
+        } else {
+            GxtLanguage::Other('?')
+        },
         version: 0,
         tkey_offset: 0,
         tkey_size: 0,
@@ -211,6 +243,7 @@ pub fn parse(data: &[u8]) -> Result<(GxtFile, Gta1Info), String> {
         separators,
         footer_values,
         extended_prefix: decoded.extended_prefix.unwrap_or(LONDON_PREFIX),
+        japanese: decoded.japanese,
     };
     Ok((file, info))
 }
@@ -240,7 +273,7 @@ pub fn encode(
     for (index, entry) in file.entries.iter().enumerate() {
         writer.write_values(&info.key_values[index]);
         if modified.contains(&index) {
-            let values = encode_text(&entry.text, info.extended_prefix)
+            let values = encode_text(&entry.text, info.extended_prefix, info.japanese)
                 .map_err(|error| format!("Entry {}: {error}", entry.key))?;
             writer.write_values(&values);
         } else {
@@ -260,13 +293,30 @@ pub fn encode(
     Ok(data)
 }
 
-/// Check that `text` can be stored in an EFIGS GTA1 FXT file.
-pub fn validate_text(text: &str) -> Result<(), String> {
-    encode_text(text, LONDON_PREFIX).map(|_| ())
+/// Check that `text` can be stored in a GTA1 FXT file of the given kind.
+pub fn validate_text(text: &str, japanese: bool) -> Result<(), String> {
+    encode_text(text, LONDON_PREFIX, japanese).map(|_| ())
 }
 
 /// Encode text as the values that follow a record's name.
-fn encode_text(text: &str, extended_prefix: u8) -> Result<Vec<u16>, String> {
+fn encode_text(text: &str, extended_prefix: u8, japanese: bool) -> Result<Vec<u16>, String> {
+    let values = if japanese {
+        encode_text_japanese(text)?
+    } else {
+        encode_text_efigs(text, extended_prefix)?
+    };
+
+    if values.len() > MAX_STRING_BYTES {
+        return Err(format!(
+            "the text encodes to {} bytes; the limit is {MAX_STRING_BYTES}.",
+            values.len()
+        ));
+    }
+    Ok(values)
+}
+
+/// Encode text in the EFIGS (Windows-1252) encoding.
+fn encode_text_efigs(text: &str, extended_prefix: u8) -> Result<Vec<u16>, String> {
     let mut values = Vec::with_capacity(text.len());
     for ch in text.chars() {
         let byte = encoding_byte(ch).ok_or_else(|| {
@@ -313,28 +363,146 @@ fn encode_text(text: &str, extended_prefix: u8) -> Result<Vec<u16>, String> {
             _ => values.push(u16::from(byte) + 1),
         }
     }
+    Ok(values)
+}
 
-    if values.len() > MAX_STRING_BYTES {
-        return Err(format!(
-            "the text encodes to {} bytes; the limit is {MAX_STRING_BYTES}.",
-            values.len()
-        ));
+/// Compute the three-byte Japanese escape for a Shift-JIS code, or `None`
+/// when the code is outside the range the formula can represent.
+///
+/// Lead bytes `0xF0` and above (the Windows-31J extension block) would need
+/// a prefix whose low nibble the decoder cannot turn back into the same
+/// base, so they are refused instead of silently corrupting the file.
+fn shift_jis_escape(code: u16) -> Option<[u16; 3]> {
+    if code >> 8 >= 0xF0 {
+        return None;
+    }
+    let base = ((u32::from(code) & 0xF000) + 0x1000) | 0xFFE;
+    let difference = base - u32::from(code);
+    let mut y = difference % 0x40;
+    if y < 0x3F {
+        y += 0x40;
+    }
+    let x = (difference - y) / 0x40;
+    let prefix = 0xE0 + (base >> 12);
+    Some([
+        u16::try_from(prefix).ok()?,
+        u16::try_from(0xFF - x).ok()?,
+        u16::try_from(0xFF - y).ok()?,
+    ])
+}
+
+/// Encode text in Shift-JIS with the three-byte Japanese escapes.
+///
+/// Every character is converted to its Shift-JIS (Windows-31J) bytes. A
+/// double-byte code `0xLLTT` becomes `prefix _b0_ _b1_` with
+/// `prefix = 0xE0 + (((code & 0xF000) + 0x1000) | 0xFFE) >> 12` and
+/// `D = base - code`, `Y` in `0x3F..=0x7E`, `X = (D - Y) / 0x40`,
+/// `b0 = 0xFF - X`, `b1 = 0xFF - Y`. Single bytes are stored as `byte + 1`.
+fn encode_text_japanese(text: &str) -> Result<Vec<u16>, String> {
+    let mut values = Vec::with_capacity(text.len() * 2);
+    for ch in text.chars() {
+        match ch {
+            '\n' => {
+                values.push(0x01);
+                continue;
+            }
+            '[' => {
+                return Err(
+                    "the '[' character cannot be stored in GTA1 text because it starts a \
+                     record name"
+                        .to_string(),
+                );
+            }
+            '\r' => {
+                return Err("carriage returns are not supported; use newlines".to_string());
+            }
+            _ => {}
+        }
+
+        let mut encoded = [0u8; 4];
+        let (bytes, _encoding, had_errors) = SHIFT_JIS.encode(ch.encode_utf8(&mut encoded));
+        if had_errors {
+            return Err(format!(
+                "character {ch:?} cannot be stored in a Japanese GTA1 FXT file because it \
+                 has no Shift-JIS code"
+            ));
+        }
+
+        let mut iter = bytes.iter().copied();
+        while let Some(first) = iter.next() {
+            match iter.next() {
+                None => {
+                    if first == 0x5C {
+                        // `\` and `¥` are stored as 0x5C in Shift-JIS, and
+                        // `0x5C + 1` is the stored form of `[`, which would
+                        // make the game read a record name here.
+                        return Err(
+                            "the '\\' and '¥' characters cannot be stored in Japanese GTA1 \
+                             text because the game would read them as a record marker; use \
+                             '＼' or the full-width '￥'"
+                                .to_string(),
+                        );
+                    }
+                    if first == 0xDF {
+                        // `0xDF + 1` is `0xE0`, the Japanese escape prefix.
+                        return Err(format!(
+                            "character {ch:?} cannot be stored in a Japanese GTA1 FXT file \
+                             because its stored byte would look like a Japanese escape"
+                        ));
+                    }
+                    if (0x00..=0x1F).contains(&first) || first == 0x7F {
+                        return Err(format!(
+                            "control character U+{first:04X} cannot be stored in GTA1 text"
+                        ));
+                    }
+                    values.push(u16::from(first) + 1);
+                }
+                Some(second) => {
+                    let code = (u16::from(first) << 8) | u16::from(second);
+                    let escape = shift_jis_escape(code).ok_or_else(|| {
+                        format!(
+                            "character {ch:?} uses the Shift-JIS code 0x{code:04X}, which is \
+                             outside the range a Japanese GTA1 FXT file can store"
+                        )
+                    })?;
+                    values.extend_from_slice(&escape);
+                }
+            }
+        }
     }
     Ok(values)
 }
 
-/// One decoded byte, a source span, and the extended prefix seen so far.
+/// Decode a record's bytes as Shift-JIS (Japanese) or Windows-1252 (EFIGS).
+fn decode_text(bytes: &[u8], japanese: bool) -> String {
+    if japanese {
+        let (text, _encoding, _had_errors) = SHIFT_JIS.decode(bytes);
+        text.into_owned()
+    } else {
+        decode_cp1252(bytes)
+    }
+}
+
+/// One decoded byte, its span in the value stream, whether it starts a
+/// character, and the encodings seen so far.
 struct Decoded {
     bytes: Vec<u8>,
     spans: Vec<(usize, usize)>,
+    /// True for every byte that begins a character or escape sequence. A
+    /// Shift-JIS trail byte can equal `[` or `]`, so record boundaries may
+    /// only sit on bytes where this is true.
+    starts: Vec<bool>,
     extended_prefix: Option<u8>,
+    japanese: bool,
 }
 
-/// Decode the unmasked value stream into EFIGS bytes.
+/// Decode the unmasked value stream into EFIGS or Shift-JIS bytes.
 fn decode_values(values: &[u16]) -> Result<Decoded, String> {
     let mut bytes = Vec::with_capacity(values.len());
     let mut spans = Vec::with_capacity(values.len());
+    let mut starts = Vec::with_capacity(values.len());
     let mut extended_prefix = None;
+    let mut japanese = false;
     let mut index = 0usize;
 
     while index < values.len() {
@@ -351,17 +519,41 @@ fn decode_values(values: &[u16]) -> Result<Decoded, String> {
                     .get(index + 1)
                     .ok_or_else(|| "The file ends inside a 0x00 escape.".to_string())?;
                 index += 2;
-                for operand in [first, second] {
+                for (position, operand) in [first, second].into_iter().enumerate() {
                     let value = operand.checked_sub(1).ok_or_else(|| {
                         "The file contains a 0x00 escape with a 0x00 operand.".to_string()
                     })?;
-                    push_decoded(&mut bytes, &mut spans, value, start, index)?;
+                    push_decoded(
+                        &mut bytes,
+                        &mut spans,
+                        &mut starts,
+                        value,
+                        position == 0,
+                        start,
+                        index,
+                    )?;
                 }
             }
-            0x01 => push_decoded(&mut bytes, &mut spans, u16::from(b'\n'), start, index)?,
+            0x01 => push_decoded(
+                &mut bytes,
+                &mut spans,
+                &mut starts,
+                u16::from(b'\n'),
+                true,
+                start,
+                index,
+            )?,
             0x84 => {
                 let operand = next_value(values, &mut index, "the 0x84 escape")?;
-                push_decoded(&mut bytes, &mut spans, operand + 0xC0 - 1, start, index)?;
+                push_decoded(
+                    &mut bytes,
+                    &mut spans,
+                    &mut starts,
+                    operand + 0xC0 - 1,
+                    true,
+                    start,
+                    index,
+                )?;
                 extended_prefix.get_or_insert(LONDON_PREFIX);
             }
             0xC3 => {
@@ -369,28 +561,83 @@ fn decode_values(values: &[u16]) -> Result<Decoded, String> {
                 let value = operand.checked_sub(1).ok_or_else(|| {
                     "The file contains a 0xC3 escape with a 0x00 operand.".to_string()
                 })?;
-                push_decoded(&mut bytes, &mut spans, value, start, index)?;
+                push_decoded(
+                    &mut bytes,
+                    &mut spans,
+                    &mut starts,
+                    value,
+                    true,
+                    start,
+                    index,
+                )?;
             }
             0xC4 => {
                 let operand = next_value(values, &mut index, "the 0xC4 escape")?;
-                push_decoded(&mut bytes, &mut spans, operand + 0x40 - 1, start, index)?;
+                push_decoded(
+                    &mut bytes,
+                    &mut spans,
+                    &mut starts,
+                    operand + 0x40 - 1,
+                    true,
+                    start,
+                    index,
+                )?;
                 extended_prefix.get_or_insert(GTA1_PREFIX);
             }
             0xE0..=0xFF => {
-                return Err(
-                    "This GTA1 FXT file uses Japanese text, which this viewer does not \
-                     support yet."
-                        .to_string(),
-                );
+                // A Japanese character: `0xEz b0 b1` encodes the Shift-JIS
+                // code `0x?FFE - 0x40*(0xFF-b0) - (0xFF-b1)`, where `?` is the
+                // low nibble of the prefix. The game accepts `0xFz` like
+                // `0xEz`, so the nibble is what matters here.
+                let b0 = next_value(values, &mut index, "the Japanese escape")?;
+                let b1 = next_value(values, &mut index, "the Japanese escape")?;
+                let base = (u32::from(value & 0x0F) << 12) + 0xFFE;
+                let shift_jis =
+                    i64::from(base) - 0x40 * i64::from(0xFF - b0) - i64::from(0xFF - b1);
+                let code = u16::try_from(shift_jis).map_err(|_| {
+                    format!(
+                        "The file contains a Japanese escape that decodes to the invalid \
+                         Shift-JIS value 0x{shift_jis:X}."
+                    )
+                })?;
+                japanese = true;
+                push_decoded(
+                    &mut bytes,
+                    &mut spans,
+                    &mut starts,
+                    code >> 8,
+                    true,
+                    start,
+                    index,
+                )?;
+                push_decoded(
+                    &mut bytes,
+                    &mut spans,
+                    &mut starts,
+                    code & 0xFF,
+                    false,
+                    start,
+                    index,
+                )?;
             }
-            _ => push_decoded(&mut bytes, &mut spans, value - 1, start, index)?,
+            _ => push_decoded(
+                &mut bytes,
+                &mut spans,
+                &mut starts,
+                value - 1,
+                true,
+                start,
+                index,
+            )?,
         }
     }
 
     Ok(Decoded {
         bytes,
         spans,
+        starts,
         extended_prefix,
+        japanese,
     })
 }
 
@@ -405,7 +652,9 @@ fn next_value(values: &[u16], index: &mut usize, what: &str) -> Result<u16, Stri
 fn push_decoded(
     bytes: &mut Vec<u8>,
     spans: &mut Vec<(usize, usize)>,
+    starts: &mut Vec<bool>,
     value: u16,
+    first: bool,
     start: usize,
     end: usize,
 ) -> Result<(), String> {
@@ -413,6 +662,7 @@ fn push_decoded(
         .map_err(|_| format!("A decoded character value 0x{value:X} does not fit in a byte."))?;
     bytes.push(byte);
     spans.push((start, end));
+    starts.push(first);
     Ok(())
 }
 
@@ -588,8 +838,9 @@ fn build_fxt_with(entries: &[(&str, &str)], prefix: u8, footer: &[u16]) -> Vec<u
         values.push(0x5E);
 
         key_values.push(values);
-        text_values
-            .push(encode_text(text, prefix).expect("test GTA1 text should be representable"));
+        text_values.push(
+            encode_text(text, prefix, false).expect("test GTA1 text should be representable"),
+        );
         separators.push(vec![0x01]);
         file.entries.push(GxtEntry {
             key: (*key).to_string(),
@@ -609,6 +860,7 @@ fn build_fxt_with(entries: &[(&str, &str)], prefix: u8, footer: &[u16]) -> Vec<u
         separators,
         footer_values: footer.to_vec(),
         extended_prefix: prefix,
+        japanese: false,
     };
     encode(&file, &info, &BTreeSet::new()).expect("test GTA1 FXT should encode")
 }
@@ -618,6 +870,23 @@ fn raw_fxt(values: &[u16]) -> Vec<u8> {
     let mut writer = Writer::new();
     writer.write_values(values);
     writer.finish()
+}
+
+/// Build a small Japanese GTA1 FXT file from key/text pairs. Test helper.
+#[cfg(test)]
+fn build_japanese_fxt(entries: &[(&str, &str)]) -> Vec<u8> {
+    let mut values = Vec::new();
+    for (key, text) in entries {
+        values.push(0x5C);
+        for byte in key.as_bytes() {
+            values.push(u16::from(*byte) + 1);
+        }
+        values.push(0x5E);
+        values.extend(encode_text_japanese(text).expect("test Japanese text should encode"));
+        values.push(0x01);
+    }
+    values.extend_from_slice(&[0x5C, 0x5E, 0x01, 0x5C, 0x5E]);
+    raw_fxt(&values)
 }
 
 #[cfg(test)]
@@ -735,13 +1004,148 @@ mod tests {
     }
 
     #[test]
-    fn rejects_japanese_files_with_a_clear_error() {
-        // [2001] + three-byte Japanese escape + newline + []
+    fn decodes_japanese_escapes_to_shift_jis_text() {
+        // [2001] + E9 8E 86 (Shift-JIS 0x8345, ウ) + newline + []
         let values = [
-            0x5C, 0x33, 0x31, 0x31, 0x33, 0x5E, 0xE9, 0x80, 0x80, 0x01, 0x5C, 0x5E,
+            0x5C, 0x33, 0x31, 0x31, 0x32, 0x5E, 0xE9, 0x8E, 0x86, 0x01, 0x5C, 0x5E,
         ];
-        let error = parse(&raw_fxt(&values)).unwrap_err();
-        assert!(error.contains("Japanese"), "{error}");
+        let (file, info) = parse(&raw_fxt(&values)).unwrap();
+        assert_eq!(file.entries.len(), 1);
+        assert_eq!(file.entries[0].key, "2001");
+        assert_eq!(file.entries[0].text, "ウ");
+        assert_eq!(file.language, GxtLanguage::Japanese);
+        assert!(info.is_japanese());
+        assert_eq!(
+            encode(&file, &info, &BTreeSet::new()).unwrap(),
+            raw_fxt(&values)
+        );
+    }
+
+    #[test]
+    fn japanese_files_roundtrip_exactly() {
+        // Mixed full-width kana, kanji, punctuation, ASCII and half-width
+        // katakana, with the 0x815B trail byte that equals '['.
+        let data = build_japanese_fxt(&[(
+            "2001",
+            "サウス・パークの電話に出るんだ。Good luck!\n半角ｶﾀｶﾅと―ダッシュ。",
+        )]);
+        let (file, info) = parse(&data).unwrap();
+        assert!(info.is_japanese());
+        assert_eq!(file.language, GxtLanguage::Japanese);
+        assert_eq!(
+            file.entries[0].text,
+            "サウス・パークの電話に出るんだ。Good luck!\n半角ｶﾀｶﾅと―ダッシュ。"
+        );
+        assert_eq!(encode(&file, &info, &BTreeSet::new()).unwrap(), data);
+    }
+
+    #[test]
+    fn editing_a_japanese_record_reencodes_only_that_record() {
+        let data = build_japanese_fxt(&[("2001", "最初の文"), ("2002", "手つかずの文")]);
+        let (mut file, info) = parse(&data).unwrap();
+        file.entries[0].text = "編集後の文です。".to_string();
+
+        let saved = encode(&file, &info, &BTreeSet::from([0])).unwrap();
+        let (reparsed, _info) = parse(&saved).unwrap();
+        assert_eq!(reparsed.entries[0].text, "編集後の文です。");
+        assert_eq!(reparsed.entries[1].text, "手つかずの文");
+
+        // The untouched record keeps its original escape bytes verbatim.
+        let (file, info) = parse(&data).unwrap();
+        let saved = encode(&file, &info, &BTreeSet::from([0])).unwrap();
+        let tail = &data[data.len() - info.text_values[1].len() - 8..];
+        assert!(saved.ends_with(tail));
+    }
+
+    #[test]
+    fn the_japanese_escape_formula_matches_the_reference() {
+        // The reference example: Shift-JIS 0x8345 (ウ) encodes as E9 8E 86.
+        assert_eq!(shift_jis_escape(0x8345), Some([0xE9, 0x8E, 0x86]));
+        assert_eq!(encode_text_japanese("ウ").unwrap(), vec![0xE9, 0x8E, 0x86]);
+
+        // Every double-byte code the formula can represent decodes back to
+        // its own code, across the whole range the escape prefixes cover.
+        for code in 0x8140u16..=0xEFFF {
+            let Some(escape) = shift_jis_escape(code) else {
+                continue;
+            };
+            let base = (u32::from(escape[0] & 0x0F) << 12) + 0xFFE;
+            let roundtripped =
+                i64::from(base) - 0x40 * i64::from(0xFF - escape[1]) - i64::from(0xFF - escape[2]);
+            assert_eq!(roundtripped, i64::from(code), "0x{code:04X}");
+        }
+    }
+
+    #[test]
+    fn rejects_text_that_would_break_japanese_parsing() {
+        let data = build_japanese_fxt(&[("2001", "テスト")]);
+        let (mut file, info) = parse(&data).unwrap();
+
+        // A char whose Shift-JIS byte + 1 would look like the '[' marker
+        // (backslash and yen are both 0x5C).
+        for (text, expected) in [
+            ("円は\\100", "record marker"),
+            ("円は¥100", "record marker"),
+            ("a\u{0001}b", "control character"),
+            ("a€b", "no Shift-JIS code"),
+        ] {
+            file.entries[0].text = text.to_string();
+            let error = encode(&file, &info, &BTreeSet::from([0])).unwrap_err();
+            assert!(error.contains(expected), "{text:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn rejects_shift_jis_codes_outside_the_escape_range() {
+        // Lead bytes 0xF0 and above (the Windows-31J extension block) would
+        // need a prefix the decoder cannot round-trip, so they are refused.
+        assert!(shift_jis_escape(0xEFFF).is_some());
+        assert!(shift_jis_escape(0xF040).is_none());
+        assert!(shift_jis_escape(0xFFFF).is_none());
+
+        // Characters without any Shift-JIS code are rejected as well.
+        let data = build_japanese_fxt(&[("2001", "テスト")]);
+        let (mut file, info) = parse(&data).unwrap();
+        file.entries[0].text = "\u{E000}".to_string();
+        let error = encode(&file, &info, &BTreeSet::from([0])).unwrap_err();
+        assert!(error.contains("no Shift-JIS code"), "{error}");
+    }
+
+    #[test]
+    fn decodes_a_shipped_japanese_file_when_one_is_available() {
+        let Ok(path) = std::env::var("GTA1_JAPANESE_FXT") else {
+            return;
+        };
+        let Ok(data) = std::fs::read(path) else {
+            return;
+        };
+        let (file, info) = parse(&data).unwrap();
+        assert!(info.is_japanese());
+        assert_eq!(file.language, GxtLanguage::Japanese);
+        assert!(!file.entries.is_empty());
+        assert!(file.entries.iter().any(|entry| entry
+            .text
+            .chars()
+            .any(|ch| ('\u{3040}'..='\u{30FF}').contains(&ch)
+                || ('\u{4E00}'..='\u{9FFF}').contains(&ch))));
+        assert_eq!(encode(&file, &info, &BTreeSet::new()).unwrap(), data);
+    }
+
+    /// Local byte-level regression check: set `GTA1_SHIPPED_FXT` to a shipped
+    /// EFIGS file to verify that parsing and re-encoding without edits
+    /// reproduces it exactly.
+    #[test]
+    fn roundtrips_a_shipped_efigs_file_when_one_is_available() {
+        let Ok(path) = std::env::var("GTA1_SHIPPED_FXT") else {
+            return;
+        };
+        let Ok(data) = std::fs::read(path) else {
+            return;
+        };
+        let (file, info) = parse(&data).unwrap();
+        assert!(!info.is_japanese());
+        assert!(!file.entries.is_empty());
+        assert_eq!(encode(&file, &info, &BTreeSet::new()).unwrap(), data);
     }
 
     #[test]

@@ -16,9 +16,6 @@ pub(crate) enum Tab {
 }
 
 /// Which container format the loaded file came from.
-///
-/// The PS1 `.fxt` format is read-only: it stores its text as a compressed
-/// phrase table that cannot be rebuilt from the decoded strings alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SourceKind {
     Gxt,
@@ -169,7 +166,7 @@ impl App {
                 self.fxt_info = info;
                 self.notice = Some(if kind == SourceKind::Fxt {
                     format!(
-                        "Loaded {} strings from the PS1 FXT file. FXT files are read-only.",
+                        "Loaded {} strings from the PS1 FXT file. Editing is locked.",
                         gxt.entries.len()
                     )
                 } else {
@@ -334,17 +331,9 @@ impl App {
 
     pub(crate) fn save_changes(&mut self) {
         let Some(path) = self.loaded_path.clone() else {
-            self.error = Some("Load a .gxt file before saving.".to_string());
+            self.error = Some("Load a .gxt or .fxt file before saving.".to_string());
             return;
         };
-        if self.format == SourceKind::Fxt {
-            self.error = Some(
-                "PS1 FXT files are read-only in this viewer; their compressed \
-                 phrase table cannot be rebuilt from the decoded text."
-                    .to_string(),
-            );
-            return;
-        }
         if self.locked {
             self.error = Some("Unlock editing before saving changes.".to_string());
             return;
@@ -355,21 +344,42 @@ impl App {
         }
 
         let Some(gxt) = self.gxt.as_ref() else {
-            self.error = Some("Load a .gxt file before saving.".to_string());
+            self.error = Some("Load a .gxt or .fxt file before saving.".to_string());
             return;
         };
 
-        let bytes = match gxt.to_bytes(&self.dirty_entries) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                self.error = Some(format!("Could not encode the edited text: {error}"));
-                self.notice = None;
-                return;
+        let bytes = match self.format {
+            SourceKind::Gxt => match gxt.to_bytes(&self.dirty_entries) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    self.error = Some(format!("Could not encode the edited text: {error}"));
+                    self.notice = None;
+                    return;
+                }
+            },
+            SourceKind::Fxt => {
+                let Some(info) = self.fxt_info.as_ref() else {
+                    self.error = Some("The FXT layout is missing; reload the file.".to_string());
+                    self.notice = None;
+                    return;
+                };
+                match fxt::encode(gxt, info) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        self.error = Some(format!("Could not encode the edited text: {error}"));
+                        self.notice = None;
+                        return;
+                    }
+                }
             }
         };
 
-        let reparsed = match GxtFile::parse(&bytes) {
-            Ok(gxt) => gxt,
+        let reparsed = match self.format {
+            SourceKind::Gxt => GxtFile::parse(&bytes).map(|gxt| (gxt, None)),
+            SourceKind::Fxt => fxt::parse(&bytes).map(|(gxt, info)| (gxt, Some(info))),
+        };
+        let (reparsed, new_info) = match reparsed {
+            Ok(reparsed) => reparsed,
             Err(error) => {
                 self.error = Some(format!("Could not validate the edited file: {error}"));
                 self.notice = None;
@@ -383,6 +393,7 @@ impl App {
                 self.file_size = bytes.len();
                 self.original_gxt = Some(reparsed.clone());
                 self.gxt = Some(reparsed);
+                self.fxt_info = new_info;
                 self.dirty_entries.clear();
                 self.error = None;
                 self.notice = Some(format!(

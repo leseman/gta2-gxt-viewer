@@ -1,5 +1,5 @@
-//! A small, standalone viewer and optional editor for GTA2 GXT text files,
-//! with read-only support for the PlayStation `.fxt` format.
+//! A small, standalone viewer and optional editor for GTA2 text files, in both
+//! the PC `.gxt` format and the PlayStation `.fxt` format.
 //!
 //! The viewer loads a file chosen by the user, lists its keys and decoded
 //! strings, and shows GTA2's colour and accelerator markers. Editing is locked

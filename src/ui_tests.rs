@@ -272,7 +272,7 @@ fn saving_writes_the_edited_file_to_disk() {
 }
 
 #[test]
-fn fxt_files_open_read_only_and_render() {
+fn fxt_files_open_and_can_be_edited_and_saved() {
     let directory =
         std::env::temp_dir().join(format!("gxt-viewer-fxt-test-{}", std::process::id()));
     let path = directory.join("example.fxt");
@@ -298,16 +298,35 @@ fn fxt_files_open_read_only_and_render() {
     assert_eq!(gxt.entries[0].speaker, Some(gxt::GxtSpeaker::new(0x217A)));
     assert_eq!(gxt.entries[1].key, "0001");
 
-    // Saving must refuse, and unlocking must never be offered.
+    // Saving is refused while editing is locked.
     app.save_changes();
     assert!(
         app.error
             .as_deref()
-            .is_some_and(|error| error.contains("read-only")),
+            .is_some_and(|error| error.contains("Unlock")),
         "{:?}",
         app.error
     );
-    assert!(app.locked);
+
+    // Unlock, edit a line and save it back as a valid FXT file.
+    app.locked = false;
+    app.set_entry_text(0, "What happened, Gecko? (edited)".to_string());
+    assert!(app.has_unsaved_changes());
+    app.save_changes();
+    assert!(app.error.is_none(), "{:?}", app.error);
+    assert!(!app.has_unsaved_changes());
+
+    let saved = std::fs::read(&path).unwrap();
+    let (reparsed, _info) = fxt::parse(&saved).unwrap();
+    assert_eq!(reparsed.entries[0].text, "What happened, Gecko? (edited)");
+    assert_eq!(
+        reparsed.entries[0].speaker,
+        Some(gxt::GxtSpeaker::new(0x217A))
+    );
+    assert_eq!(
+        reparsed.entries[1].text,
+        "Use the #Flamethrower# to kill #30 people#!"
+    );
 
     // Both tabs render without panicking.
     let ctx = egui::Context::default();

@@ -2,6 +2,7 @@
 
 use crate::app::{is_numeric_key, App, EntryFilter, SourceKind, Tab};
 use crate::export::ExportFormat;
+use crate::fxt;
 use crate::gxt::{self, styled_runs, GxtEntry};
 use crate::storage::{backup_dir, backup_file, format_bytes};
 use eframe::egui::{self, Color32, FontId, RichText, Stroke};
@@ -242,14 +243,7 @@ impl App {
                 });
 
                 ui.separator();
-                if self.format == SourceKind::Fxt {
-                    ui.label(RichText::new("🔒 Read-only (PS1 FXT)").weak())
-                        .on_hover_text(
-                            "The PS1 FXT format stores its text as a compressed phrase \
-                             table that this viewer cannot rebuild, so these files are \
-                             read-only.",
-                        );
-                } else if self.locked {
+                if self.locked {
                     ui.label(RichText::new("🔒 Editing locked").weak());
                     if ui.button("Unlock editing…").clicked() {
                         unlock_requested = true;
@@ -575,15 +569,7 @@ impl App {
         });
 
         ui.add_space(8.0);
-        if self.format == SourceKind::Fxt {
-            ui.label(
-                RichText::new(
-                    "🔒 This PS1 FXT file is read-only: its compressed phrase table \
-                     cannot be rebuilt from the decoded text.",
-                )
-                .weak(),
-            );
-        } else if self.locked {
+        if self.locked {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("🔒 Editing is locked.").weak());
                 if ui.button("Unlock editing…").clicked() {
@@ -592,6 +578,7 @@ impl App {
                 }
             });
         } else {
+            let is_fxt = self.format == SourceKind::Fxt;
             ui.label(RichText::new("Edit text").strong());
             let response = ui.add(
                 egui::TextEdit::multiline(&mut entry.text)
@@ -608,15 +595,19 @@ impl App {
                 self.ensure_selection();
             }
 
-            match gxt::encode_text(&entry.text) {
-                Ok(_) => {
-                    ui.label(
-                        RichText::new(
-                            "Formatting markers are stored literally. Newlines are allowed.",
-                        )
-                        .small()
-                        .weak(),
-                    );
+            let validation = if is_fxt {
+                fxt::entry_units(&entry).map(|_| ())
+            } else {
+                gxt::encode_text(&entry.text).map(|_| ())
+            };
+            match validation {
+                Ok(()) => {
+                    let hint = if is_fxt {
+                        "FXT words are separated by single spaces; markers are stored literally."
+                    } else {
+                        "Formatting markers are stored literally. Newlines are allowed."
+                    };
+                    ui.label(RichText::new(hint).small().weak());
                 }
                 Err(error) => {
                     ui.colored_label(Color32::from_rgb(235, 110, 110), error);
@@ -679,7 +670,7 @@ impl App {
 
                     if is_fxt {
                         ui.label("Format");
-                        ui.monospace("PS1 FXT (read-only)");
+                        ui.monospace("PS1 FXT");
                         ui.end_row();
                     } else {
                         ui.label("Language");
@@ -784,7 +775,8 @@ impl App {
                  key order; the key names themselves live in the game code and are \
                  not stored in the file, so entries are numbered by position here. \
                  A leading lowercase letter (k, l, m, n, r, s, y, z) names the \
-                 faction speaking the line. FXT files are read-only in this viewer.",
+                 faction speaking the line. Saving rebuilds the phrase table and \
+                 keeps every key pointing at its original string slot.",
             );
         } else {
             ui.label(

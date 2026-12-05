@@ -96,8 +96,11 @@ Formatting markers:
 - [x] CSV formula neutralization on export.
 - [x] Parser limits for file, entry, string and total text size.
 - [x] Exclusively created temporary files for atomic saves.
-- [x] Read-only support for the PS1 `.fxt` text format (phrase-dictionary
-      decoder, speaker prefixes, export).
+- [x] PS1 `.fxt` support: phrase-dictionary decoder, speaker prefixes, export,
+      and editing that rebuilds the phrase table while preserving the character
+      table and TKEY key order.
+- [x] FXT encoder unit tests plus a local byte-level check against all 13
+      shipped PS1 language files (TKEY/CTRN/PHRZ unchanged, key mapping kept).
 - [ ] README screenshots.
 - [x] Keyboard navigation in the entry list, with open/save/search shortcuts.
 - [x] GitHub publication: code-only, no game data, no built binaries.

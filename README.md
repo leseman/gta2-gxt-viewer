@@ -2,11 +2,11 @@
 
 [![ci](https://github.com/leseman/gta2-gxt-viewer/actions/workflows/ci.yml/badge.svg)](https://github.com/leseman/gta2-gxt-viewer/actions/workflows/ci.yml)
 
-A small, standalone viewer and editor for GTA2 `.gxt` game text files.
-It lists every key in a file, decodes the text with GTA2's own character table,
-and shows dialogue speaker codes and formatting markers. Editing is locked by
-default; the file is only written when you explicitly unlock editing and press
-**Save**. PlayStation `.fxt` text files can be opened read-only.
+A small, standalone viewer and editor for GTA2 `.gxt` and PlayStation `.fxt`
+game text files. It lists every key in a file, decodes the text with GTA2's own
+character table, and shows dialogue speaker codes and formatting markers.
+Editing is locked by default; the file is only written when you explicitly
+unlock editing and press **Save**.
 
 > **No game data is included in this repository.** You must own a copy of GTA2
 > and point the viewer at your own `.gxt` file. The `.gitignore` deliberately
@@ -37,7 +37,8 @@ default; the file is only written when you explicitly unlock editing and press
   the source when you press **Save**;
 - revert unsaved edits or warn before opening another file;
 - navigate entries with the keyboard and use common shortcuts;
-- open PlayStation `.fxt` text files read-only (see below);
+- open and edit PlayStation `.fxt` text files, rebuilding their phrase table
+  on save (see below);
 - show a file overview and speaker counts side by side, including language,
   version, TKEY/TDAT block sizes and per-speaker counts.
 
@@ -128,7 +129,7 @@ apostrophe prefix so opening the CSV in Excel or LibreOffice treats GXT text as
 data rather than a formula. Both exports are UTF-8 and contain every entry in
 the file, regardless of the current list filter or search query.
 
-Exporting never changes the source `.gxt` file.
+Exporting never changes the source file.
 
 ## Editing text
 
@@ -147,14 +148,16 @@ and offers these choices:
 
 While unlocked, the selected entry has an editable multiline text box. GTA2
 formatting markers (`#`, `&`, and the credits colour codes) are edited as
-literal text, and newlines are allowed. A live check warns if the text contains
-a character that GTA2's character table cannot store.
+literal text, and newlines are allowed. A live check warns if the text cannot
+be stored in the loaded format.
 
-Press **Save** to write the file. The save is validated first, unmodified
-entries keep their original code units, changed strings are re-encoded with
-GTA2's character table, and the file is replaced through a uniquely created
+Press **Save** to write the file. The save is validated first. For `.gxt`
+files, unmodified entries keep their original code units and changed strings
+are re-encoded with GTA2's character table. For `.fxt` files, the phrase table
+and bit streams are rebuilt while the character table and key order are
+preserved. In both cases the file is replaced through a uniquely created
 temporary file in the same directory, so a partial write cannot leave a
-half-written `.gxt` and a pre-existing symlink cannot redirect the write.
+half-written file and a pre-existing symlink cannot redirect the write.
 **Revert…** discards unsaved changes. Opening another file while edits are
 unsaved also asks for confirmation.
 
@@ -162,7 +165,7 @@ unsaved also asks for confirmation.
 
 | Shortcut | Action |
 | --- | --- |
-| `Cmd/Ctrl+O` | Open a `.gxt` file |
+| `Cmd/Ctrl+O` | Open a `.gxt` or `.fxt` file |
 | `Cmd/Ctrl+S` | Save unsaved edits while editing is unlocked |
 | `Cmd/Ctrl+F` | Focus the entry search box |
 | `↑` / `↓` | Previous / next entry |
@@ -208,15 +211,27 @@ the serializer keeps each unmodified entry's original code units, rebuilds the
 TDAT block so edited strings can change length, and writes fresh offsets for
 every entry. Unmodified keys are preserved byte-for-byte.
 
-## PS1 FXT files (read-only)
+## PS1 FXT files
 
 The PlayStation release of GTA2 stores its game text in `.FXT` files
 (`BIL.FXT`, `STE.FXT`, `WIL.FXT`, `GENERIC.FXT` and the bonus-stage files).
 They are text files, but in a completely different container from the PC
 format: the whole text is compressed with a two-level phrase dictionary. The
-viewer decodes them and shows the strings, but they are **read-only** — the
-compressed phrase table cannot be rebuilt from the decoded text, so editing
-and saving are disabled for FXT files.
+viewer decodes them, and can also save edits by rebuilding that dictionary.
+
+When saving an FXT file the viewer:
+
+- keeps the original character table, so unused speaker codes survive, and
+  appends any characters the edit introduced;
+- rebuilds the sorted phrase table and both bit streams from the edited text;
+- writes the TKEY offsets back in their original key order, so every game key
+  still points at the string slot it pointed at before the edit;
+- re-parses the result before writing it, exactly as it does for `.gxt` saves.
+
+Each string is stored as words separated by single spaces, so edited text
+cannot contain leading, trailing or repeated spaces. A string without a
+speaker also cannot begin with one of the faction letters, because the format
+would decode it as dialogue.
 
 The layout, reverse-engineered from the shipped files (all integers
 little-endian, chunks tiled back to back):

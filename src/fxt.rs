@@ -1,4 +1,4 @@
-//! Read-only parser for the PlayStation GTA2 `FXT` text format.
+//! Parser and encoder for the PlayStation GTA2 `FXT` text format.
 //!
 //! The PSX release of GTA2 stores its game text in `.FXT` files. No public
 //! documentation of the format exists; this module implements the layout
@@ -45,23 +45,29 @@ const MAX_STRING_UNITS: usize = 64 * 1024;
 /// Largest number of code units decoded in total.
 const MAX_TOTAL_TEXT_UNITS: usize = 32 * 1024 * 1024;
 
-/// Metadata about the decoded file, for display in the UI.
+/// Metadata about the decoded file, plus the layout details needed to save it.
 #[derive(Debug, Clone)]
 pub struct FxtInfo {
     pub phrase_count: usize,
     pub string_bits: u32,
     pub phrase_bits: u32,
     pub char_count: usize,
+    /// The original CTRN table. Keeping it means unused speaker codes and the
+    /// original character ordering survive a save.
+    ctrn: Vec<u16>,
+    /// For each TKEY slot (key order), the index of its string in storage
+    /// order. Entries are listed in storage order, so this mapping is what
+    /// keeps every game key pointing at the same text after an edit.
+    key_order: Vec<usize>,
 }
 
 /// Parse an FXT file and synthesize an in-memory [`GxtFile`] for it.
 ///
-/// The synthesized key of each entry is its zero-padded string index, since
+/// The synthesized key of each entry is its zero-padded storage index, since
 /// the real keys are not stored in the file. Faction prefixes become the
 /// matching GXT speaker codes so the rest of the viewer works unchanged.
-/// The result is meant for display and export only; it must not be saved
-/// back, because the phrase compression cannot be reproduced losslessly
-/// from the entries alone.
+/// [`FxtInfo`] also records the layout needed by [`encode`] to write the file
+/// back.
 pub fn parse(data: &[u8]) -> Result<(GxtFile, FxtInfo), String> {
     if data.len() < 4 + 8 {
         return Err(format!(
@@ -162,6 +168,22 @@ pub fn parse(data: &[u8]) -> Result<(GxtFile, FxtInfo), String> {
         );
     }
 
+    // Recover which stored string each TKEY slot points at. The offsets in
+    // `cumulative` are unique, so this is an exact inverse mapping.
+    let mut storage_by_offset = std::collections::HashMap::with_capacity(cumulative.len());
+    for (index, &offset) in cumulative.iter().enumerate() {
+        storage_by_offset.insert(offset, index);
+    }
+    let key_order = tkey
+        .iter()
+        .map(|offset| {
+            storage_by_offset.get(offset).copied().ok_or_else(|| {
+                "A TKEY offset does not match any decoded string; the file may be corrupt."
+                    .to_string()
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
     let entries = strings
         .into_iter()
         .zip(cumulative)
@@ -174,6 +196,8 @@ pub fn parse(data: &[u8]) -> Result<(GxtFile, FxtInfo), String> {
         string_bits,
         phrase_bits,
         char_count: ctrn.len(),
+        ctrn,
+        key_order,
     };
 
     let file = GxtFile {
@@ -390,6 +414,21 @@ fn decode_strings(
     Ok(strings)
 }
 
+/// The lowercase faction letter that stands in for a speaker code in FXT text.
+fn speaker_letter(code: u16) -> Option<char> {
+    match code {
+        0x216B => Some('k'), // Krishna
+        0x216C => Some('l'), // Loony
+        0x216D => Some('m'), // Russian / Kovski
+        0x216E => Some('n'), // Neutral
+        0x2172 => Some('r'), // Redneck
+        0x2173 => Some('s'), // Scientist
+        0x2179 => Some('y'), // Yakuza
+        0x217A => Some('z'), // Zaibatsu
+        _ => None,
+    }
+}
+
 /// Split a decoded string into an optional faction code and the remaining text.
 fn split_speaker(text: &str) -> (Option<GxtSpeaker>, &str) {
     let Some(first) = text.chars().next() else {
@@ -429,123 +468,331 @@ fn decode_entry(index: usize, offset: u32, raw: String) -> GxtEntry {
     }
 }
 
-/// Build a minimal FXT file from plain strings. Test helper, also used by the
-/// UI tests in `main.rs`.
-#[cfg(test)]
-pub(crate) fn build_fxt(strings: &[&str]) -> Vec<u8> {
-    // Phrase table: the empty phrase, then the unique words, sorted.
+/// Rebuild the decompressed FXT string for an entry, including its faction
+/// letter, and check that it decodes back to the same speaker and text.
+fn entry_string(entry: &GxtEntry) -> Result<String, String> {
+    let mut full = String::new();
+    if let Some(speaker) = entry.speaker {
+        let letter = speaker_letter(speaker.code).ok_or_else(|| {
+            format!(
+                "Entry {} uses speaker code 0x{:04X}, which FXT files cannot store.",
+                entry.key, speaker.code
+            )
+        })?;
+        full.push(letter);
+    }
+    full.push_str(&entry.text);
+
+    for ch in full.chars() {
+        if u16::try_from(ch as u32).is_err() {
+            return Err(format!(
+                "Entry {} cannot be stored in an FXT file: character {ch:?} is outside \
+                 the Basic Multilingual Plane.",
+                entry.key
+            ));
+        }
+    }
+
+    let (speaker, text) = split_speaker(&full);
+    if speaker != entry.speaker || text != entry.text.as_str() {
+        let reason = if entry.speaker.is_none() {
+            "a string without a speaker cannot start with one of the faction letters \
+             k, l, m, n, r, s, y or z"
+        } else {
+            "the text does not survive an FXT decode unchanged"
+        };
+        return Err(format!(
+            "Entry {} cannot be stored in an FXT file: {reason}.",
+            entry.key
+        ));
+    }
+
+    if !full.is_empty() && full.split(' ').any(str::is_empty) {
+        return Err(format!(
+            "Entry {} cannot be stored in an FXT file: FXT strings cannot contain \
+             leading, trailing or repeated spaces.",
+            entry.key
+        ));
+    }
+
+    Ok(full)
+}
+
+/// The code units an entry would occupy in the decompressed text buffer.
+/// Used by the editor to report text that cannot be saved.
+pub fn entry_units(entry: &GxtEntry) -> Result<Vec<u16>, String> {
+    Ok(entry_string(entry)?.encode_utf16().collect())
+}
+
+/// Smallest symbol width that can index `count` values.
+fn bits_needed(count: usize) -> u32 {
+    let mut bits = 1u32;
+    while (1usize << bits) < count {
+        bits += 1;
+    }
+    bits
+}
+
+/// MSB-first bit writer, the counterpart of [`BitReader`].
+struct BitWriter {
+    data: Vec<u8>,
+    acc: u32,
+    filled: u32,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self {
+            data: Vec::new(),
+            acc: 0,
+            filled: 0,
+        }
+    }
+
+    fn write(&mut self, symbol: u32, bits: u32) {
+        self.acc = (self.acc << bits) | symbol;
+        self.filled += bits;
+        while self.filled >= 8 {
+            self.filled -= 8;
+            self.data.push((self.acc >> self.filled) as u8);
+        }
+        self.acc &= (1u32 << self.filled) - 1;
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.filled > 0 {
+            self.data.push((self.acc << (8 - self.filled)) as u8);
+        }
+        self.data
+    }
+}
+
+fn append_chunk(out: &mut Vec<u8>, magic: &[u8; 4], payload: &[u8]) -> Result<(), String> {
+    let size = u32::try_from(payload.len())
+        .map_err(|_| "The edited file is too large for an FXT chunk.".to_string())?;
+    out.extend_from_slice(magic);
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(payload);
+    Ok(())
+}
+
+/// Rebuild an FXT file from the current entries and the layout it was loaded
+/// with.
+///
+/// The phrase table is regenerated from the edited text, but the character
+/// table and the TKEY key order are preserved from the original file. That
+/// keeps unused speaker codes and, more importantly, keeps every game key
+/// pointing at the same string slot after an edit.
+pub fn encode(file: &GxtFile, info: &FxtInfo) -> Result<Vec<u8>, String> {
+    let mut strings = Vec::with_capacity(file.entries.len());
+    for entry in &file.entries {
+        strings.push(entry_string(entry)?);
+    }
+
+    if info.key_order.len() != strings.len() {
+        return Err(format!(
+            "The FXT layout lists {} keys but the file has {} strings.",
+            info.key_order.len(),
+            strings.len()
+        ));
+    }
+    if strings.len() > MAX_STRINGS {
+        return Err(format!(
+            "The edited file has {} strings; the limit is {MAX_STRINGS}.",
+            strings.len()
+        ));
+    }
+
+    // Phrase 0 is the empty terminator phrase; the rest are the unique words,
+    // stored alphabetically, exactly as the shipped files do.
     let mut words = std::collections::BTreeSet::new();
-    for string in strings {
+    for string in &strings {
         for word in string.split(' ') {
             if !word.is_empty() {
-                words.insert(word.to_string());
+                words.insert(word);
             }
         }
     }
-    let phrases: Vec<String> = std::iter::once(String::new())
-        .chain(words.iter().cloned())
-        .collect();
-    let phrase_index: std::collections::HashMap<&str, usize> = phrases
-        .iter()
-        .enumerate()
-        .map(|(index, phrase)| (phrase.as_str(), index))
-        .collect();
-
-    // Character table: terminator, then every used code unit, sorted.
-    let mut chars: Vec<u16> = strings
-        .iter()
-        .flat_map(|string| string.encode_utf16())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    chars.sort_unstable();
-    let ctrn: Vec<u16> = std::iter::once(0).chain(chars).collect();
-    let ctrn_index: std::collections::HashMap<u16, u16> = ctrn
-        .iter()
-        .enumerate()
-        .map(|(index, &unit)| (unit, index as u16))
-        .collect();
-
-    fn bits_needed(count: usize) -> u32 {
-        let mut bits = 1u32;
-        while (1usize << bits) < count {
-            bits += 1;
-        }
-        bits
+    let mut phrases: Vec<&str> = Vec::with_capacity(words.len() + 1);
+    phrases.push("");
+    phrases.extend(words.iter().copied());
+    if phrases.len() > MAX_PHRASES {
+        return Err(format!(
+            "The edited file needs {} phrases; the limit is {MAX_PHRASES}.",
+            phrases.len()
+        ));
     }
+    let phrase_index: std::collections::HashMap<&str, u32> = phrases
+        .iter()
+        .enumerate()
+        .map(|(index, &phrase)| (phrase, index as u32))
+        .collect();
+
+    // Keep the original character table so unused speaker codes survive, and
+    // append any characters introduced by the edit.
+    let mut ctrn = info.ctrn.clone();
+    let mut used = std::collections::BTreeSet::new();
+    for string in &strings {
+        for ch in string.chars() {
+            let unit = u16::try_from(ch as u32).map_err(|_| {
+                format!("Character {ch:?} cannot be stored in an FXT character table.")
+            })?;
+            used.insert(unit);
+        }
+    }
+    for unit in used {
+        if !ctrn.contains(&unit) {
+            ctrn.push(unit);
+        }
+    }
+    if ctrn.len() > MAX_CTRN_UNITS {
+        return Err(format!(
+            "The edited file needs {} character codes; the limit is {MAX_CTRN_UNITS}.",
+            ctrn.len()
+        ));
+    }
+    let ctrn_index: std::collections::HashMap<u16, u32> = ctrn
+        .iter()
+        .enumerate()
+        .map(|(index, &unit)| (unit, index as u32))
+        .collect();
 
     let phrase_bits = bits_needed(ctrn.len());
     let string_bits = bits_needed(phrases.len());
-
-    fn pack(symbols: &[u32], bits: u32) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut acc = 0u32;
-        let mut filled = 0u32;
-        for &symbol in symbols {
-            acc = (acc << bits) | symbol;
-            filled += bits;
-            while filled >= 8 {
-                filled -= 8;
-                out.push((acc >> filled) as u8);
-            }
-        }
-        if filled > 0 {
-            out.push((acc << (8 - filled)) as u8);
-        }
-        out
+    if phrase_bits > 16 || string_bits > 16 {
+        return Err("The edited file needs symbol codes wider than 16 bits.".to_string());
     }
 
-    let mut phrz_symbols = vec![0u32]; // phrase 0 is empty
-    for phrase in &phrases[1..] {
-        for unit in phrase.encode_utf16() {
-            phrz_symbols.push(u32::from(ctrn_index[&unit]));
+    let mut phrz = BitWriter::new();
+    for phrase in &phrases {
+        for ch in phrase.chars() {
+            let unit = u16::try_from(ch as u32)
+                .expect("phrase characters were checked against the BMP above");
+            let symbol = ctrn_index[&unit];
+            phrz.write(symbol, phrase_bits);
         }
-        phrz_symbols.push(0);
+        phrz.write(0, phrase_bits);
     }
 
-    let mut strn_symbols = Vec::new();
-    for string in strings {
+    let mut strn = BitWriter::new();
+    for string in &strings {
         for word in string.split(' ') {
             if word.is_empty() {
                 continue;
             }
-            strn_symbols.push(phrase_index[word] as u32);
+            strn.write(phrase_index[word], string_bits);
         }
-        strn_symbols.push(0);
+        strn.write(0, string_bits);
     }
 
-    // TKEY holds the cumulative byte offsets of the strings.
-    let mut tkey = Vec::with_capacity(strings.len() * 4);
+    // TKEY holds cumulative byte offsets in storage order, mapped back into
+    // key order through the layout recorded when the file was parsed.
+    let mut cumulative = Vec::with_capacity(strings.len());
     let mut position = 0u32;
-    for string in strings {
-        tkey.extend_from_slice(&position.to_le_bytes());
-        position += ((string.encode_utf16().count() as u32) + 1) * 2;
+    for string in &strings {
+        cumulative.push(position);
+        let units = u32::try_from(string.encode_utf16().count())
+            .map_err(|_| "The edited text is too long for an FXT offset.".to_string())?;
+        let bytes = units
+            .checked_add(1)
+            .and_then(|units| units.checked_mul(2))
+            .ok_or_else(|| "The edited text is too long for an FXT offset.".to_string())?;
+        position = position
+            .checked_add(bytes)
+            .ok_or_else(|| "The edited text is too long for an FXT offset.".to_string())?;
     }
 
-    let ctrn_bytes: Vec<u8> = ctrn.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+    let mut tkey = Vec::with_capacity(strings.len());
+    for &storage in &info.key_order {
+        let offset = cumulative.get(storage).copied().ok_or_else(|| {
+            "The recorded FXT key order no longer matches the string table.".to_string()
+        })?;
+        tkey.push(offset);
+    }
 
-    let mut phrz = Vec::with_capacity(8 + phrz_symbols.len());
-    phrz.extend_from_slice(&phrase_bits.to_le_bytes());
-    phrz.extend_from_slice(&(phrases.len() as u32).to_le_bytes());
-    phrz.extend_from_slice(&pack(&phrz_symbols, phrase_bits));
+    let mut tkey_data = Vec::with_capacity(tkey.len() * 4);
+    for offset in tkey {
+        tkey_data.extend_from_slice(&offset.to_le_bytes());
+    }
+    let mut ctrn_data = Vec::with_capacity(ctrn.len() * 2);
+    for unit in &ctrn {
+        ctrn_data.extend_from_slice(&unit.to_le_bytes());
+    }
 
-    let mut strn = Vec::with_capacity(8 + strn_symbols.len());
-    strn.extend_from_slice(&string_bits.to_le_bytes());
-    strn.extend_from_slice(&(strings.len() as u32).to_le_bytes());
-    strn.extend_from_slice(&pack(&strn_symbols, string_bits));
+    let phrase_count = u32::try_from(phrases.len())
+        .map_err(|_| "The edited file has too many phrases.".to_string())?;
+    let string_count = u32::try_from(strings.len())
+        .map_err(|_| "The edited file has too many strings.".to_string())?;
+
+    let mut phrz_payload = Vec::new();
+    phrz_payload.extend_from_slice(&phrase_bits.to_le_bytes());
+    phrz_payload.extend_from_slice(&phrase_count.to_le_bytes());
+    phrz_payload.extend_from_slice(&phrz.finish());
+
+    let mut strn_data = strn.finish();
+    // The game's reader may fetch a whole word past the last symbol. The
+    // shipped files carry a couple of zero guard bytes after STRN, so add a
+    // full word to make an over-read at end of file harmless.
+    strn_data.resize(strn_data.len() + 4, 0);
+
+    let mut strn_payload = Vec::new();
+    strn_payload.extend_from_slice(&string_bits.to_le_bytes());
+    strn_payload.extend_from_slice(&string_count.to_le_bytes());
+    strn_payload.extend_from_slice(&strn_data);
 
     let mut out = Vec::new();
-    for (magic, payload) in [
-        (b"TKEY" as &[u8], tkey.as_slice()),
-        (b"CTRN", ctrn_bytes.as_slice()),
-        (b"PHRZ", phrz.as_slice()),
-        (b"STRN", strn.as_slice()),
-    ] {
-        out.extend_from_slice(magic);
-        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(payload);
+    append_chunk(&mut out, b"TKEY", &tkey_data)?;
+    append_chunk(&mut out, b"CTRN", &ctrn_data)?;
+    append_chunk(&mut out, b"PHRZ", &phrz_payload)?;
+    append_chunk(&mut out, b"STRN", &strn_payload)?;
+
+    if out.len() > MAX_FILE_SIZE {
+        return Err(format!(
+            "The edited file would be {} bytes; the limit is {MAX_FILE_SIZE}.",
+            out.len()
+        ));
     }
-    out
+    Ok(out)
+}
+
+/// Build a minimal FXT file from plain strings. Test helper, also used by the
+/// UI tests in `main.rs`.
+#[cfg(test)]
+pub(crate) fn build_fxt(strings: &[&str]) -> Vec<u8> {
+    use crate::gxt::GxtLanguage;
+
+    let entries = strings
+        .iter()
+        .map(|raw| {
+            let (speaker, text) = split_speaker(raw);
+            GxtEntry {
+                key: String::new(),
+                raw_key: [0; 8],
+                offset: 0,
+                raw_units: Vec::new(),
+                speaker,
+                text: text.to_string(),
+            }
+        })
+        .collect();
+    let file = GxtFile {
+        language: GxtLanguage::Other('?'),
+        version: 0,
+        tkey_offset: 0,
+        tkey_size: 0,
+        tdat_offset: 0,
+        tdat_size: 0,
+        entries,
+    };
+    let info = FxtInfo {
+        phrase_count: 0,
+        string_bits: 0,
+        phrase_bits: 0,
+        char_count: 1,
+        ctrn: vec![0],
+        key_order: (0..strings.len()).collect(),
+    };
+    encode(&file, &info).expect("test FXT should encode")
 }
 
 #[cfg(test)]
@@ -616,5 +863,89 @@ mod tests {
         let count_field = strn + 8 + 4;
         tampered[count_field..count_field + 4].copy_from_slice(&2u32.to_le_bytes());
         assert!(parse(&tampered).is_err());
+    }
+
+    #[test]
+    fn encode_roundtrips_the_decoded_strings() {
+        let source = [
+            "zWhat happened, Gecko?",
+            "kYour clumsiness has cut the job short.",
+            "Hello world",
+            "#Race for #three# laps!",
+        ];
+        let data = build_fxt(&source);
+        let (file, info) = parse(&data).unwrap();
+        let encoded = encode(&file, &info).unwrap();
+        let (again, _info) = parse(&encoded).unwrap();
+
+        assert_eq!(again.entries.len(), file.entries.len());
+        for (a, b) in again.entries.iter().zip(&file.entries) {
+            assert_eq!(a.text, b.text);
+            assert_eq!(a.speaker, b.speaker);
+            assert_eq!(a.offset, b.offset);
+        }
+    }
+
+    #[test]
+    fn encode_preserves_the_original_key_order() {
+        let data = build_fxt(&["alpha beta", "gamma delta", "epsilon zeta"]);
+        let mut permuted = data.clone();
+        // Swap the first two TKEY offsets (the payload starts at byte 8) so
+        // key order no longer matches storage order.
+        let first: [u8; 4] = permuted[8..12].try_into().unwrap();
+        let second: [u8; 4] = permuted[12..16].try_into().unwrap();
+        permuted[8..12].copy_from_slice(&second);
+        permuted[12..16].copy_from_slice(&first);
+
+        let (mut file, info) = parse(&permuted).unwrap();
+        assert_eq!(info.key_order, vec![1, 0, 2]);
+
+        file.entries[0].text = "alpha beta edited".to_string();
+        let encoded = encode(&file, &info).unwrap();
+        let (reparsed, new_info) = parse(&encoded).unwrap();
+
+        assert_eq!(new_info.key_order, vec![1, 0, 2]);
+        assert_eq!(reparsed.entries[0].text, "alpha beta edited");
+        assert_eq!(reparsed.entries[1].text, "gamma delta");
+
+        let offsets = encoded[8..8 + 12]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .collect::<Vec<_>>();
+        assert_eq!(offsets[1], 0);
+        assert_eq!(offsets[0], reparsed.entries[1].offset);
+        assert_eq!(offsets[2], reparsed.entries[2].offset);
+    }
+
+    #[test]
+    fn encode_adds_characters_introduced_by_an_edit() {
+        let data = build_fxt(&["abc def"]);
+        let (mut file, info) = parse(&data).unwrap();
+        file.entries[0].text = "abc XYZ def".to_string();
+
+        let encoded = encode(&file, &info).unwrap();
+        let (reparsed, _info) = parse(&encoded).unwrap();
+        assert_eq!(reparsed.entries[0].text, "abc XYZ def");
+    }
+
+    #[test]
+    fn encode_rejects_text_that_cannot_be_stored() {
+        let data = build_fxt(&["hello world"]);
+        let (mut file, info) = parse(&data).unwrap();
+
+        // Spaces are the phrase separator, so they cannot be doubled or lead
+        // or trail a string.
+        file.entries[0].text = "hello  world".to_string();
+        assert!(encode(&file, &info).is_err());
+        file.entries[0].text = "hello world ".to_string();
+        assert!(encode(&file, &info).is_err());
+
+        // A plain string that starts with a faction letter would decode as
+        // dialogue, silently changing its meaning.
+        file.entries[0].text = "zebra crossing".to_string();
+        let error = encode(&file, &info).unwrap_err();
+        assert!(error.contains("faction letters"), "{error}");
     }
 }

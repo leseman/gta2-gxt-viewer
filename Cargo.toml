@@ -1,8 +1,8 @@
 [package]
 name = "gxt-viewer"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2021"
-description = "A small viewer and optional editor for GTA2 GXT/PS1 FXT and GTA1/GTA London FXT game text files"
+description = "GXT-FXT Editor: a viewer and optional editor for GTA2 GXT/PS1 FXT and GTA1/GTA London FXT game text files, with Japanese and Russian support and side-by-side language comparison"
 license = "MIT"
 publish = false
 

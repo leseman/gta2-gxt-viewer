@@ -15,6 +15,7 @@ use std::path::PathBuf;
 pub(crate) enum Tab {
     Entries,
     Overview,
+    Comparison,
 }
 
 /// Which container format the loaded file came from.
@@ -57,6 +58,9 @@ pub(crate) struct App {
     /// Extra metadata when the file is a GTA1/GTA London FXT file.
     pub(crate) gta1_info: Option<Gta1Info>,
     pub(crate) gxt: Option<GxtFile>,
+    /// Second file for comparison mode (only GXT files supported).
+    pub(crate) gxt2: Option<GxtFile>,
+    pub(crate) gxt2_path: Option<PathBuf>,
     pub(crate) error: Option<String>,
     pub(crate) notice: Option<String>,
     pub(crate) tab: Tab,
@@ -94,6 +98,8 @@ impl App {
             fxt_info: None,
             gta1_info: None,
             gxt: None,
+            gxt2: None,
+            gxt2_path: None,
             error: None,
             notice: None,
             tab: Tab::Entries,
@@ -484,6 +490,20 @@ impl App {
         }
     }
 
+    /// Open a file browser to load a comparison file
+    pub(crate) fn browse_for_comparison(&mut self) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Load comparison file")
+            .add_filter("GTA text files", &["gxt", "GXT"])
+            .add_filter("All files", &["*"]);
+        if let Some(parent) = self.loaded_path.as_ref().and_then(|path| path.parent()) {
+            dialog = dialog.set_directory(parent);
+        }
+        if let Some(path) = dialog.pick_file() {
+            self.load_comparison_file(path);
+        }
+    }
+
     pub(crate) fn export_file(&mut self, format: ExportFormat) {
         let Some(gxt) = self.gxt.clone() else {
             self.error = Some("Load a .gxt or .fxt file before exporting.".to_string());
@@ -568,6 +588,41 @@ impl App {
         }
         if !self.filtered.contains(&self.selected) {
             self.selected = self.filtered[0];
+        }
+    }
+
+    /// Load a second file for comparison (only GXT files supported).
+    pub(crate) fn load_comparison_file(&mut self, path: PathBuf) {
+        let Ok(data) = read_file_limited(&path, MAX_FILE_SIZE) else {
+            self.error = Some(format!(
+                "Could not read comparison file: {}",
+                path.display()
+            ));
+            return;
+        };
+
+        if !data.starts_with(b"GBL") {
+            self.error = Some("Comparison view only supports GTA2 PC .gxt files.".to_string());
+            return;
+        }
+
+        let Ok(gxt) = GxtFile::parse(&data) else {
+            self.error = Some("Could not parse comparison file as .gxt.".to_string());
+            return;
+        };
+
+        self.gxt2 = Some(gxt);
+        self.gxt2_path = Some(path);
+        self.tab = Tab::Comparison;
+        self.notice = Some("Loaded comparison file; use the Path field to load a second file for side-by-side view.".to_string());
+    }
+
+    /// Clear the comparison file.
+    pub(crate) fn clear_comparison(&mut self) {
+        self.gxt2 = None;
+        self.gxt2_path = None;
+        if self.tab == Tab::Comparison {
+            self.tab = Tab::Entries;
         }
     }
 }

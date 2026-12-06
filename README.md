@@ -1,10 +1,11 @@
-# GTA2 GXT Viewer
+# GXT-FXT Editor
 
 [![ci](https://github.com/leseman/gta2-gxt-viewer/actions/workflows/ci.yml/badge.svg)](https://github.com/leseman/gta2-gxt-viewer/actions/workflows/ci.yml)
 
 A small, standalone viewer and editor for GTA2 `.gxt`/PlayStation `.fxt` and
 GTA1/GTA London `.FXT` game text files. It lists every key in a file, decodes
-the text, and shows GTA2 dialogue speaker codes and formatting markers. Editing
+the text, and shows GTA2 dialogue speaker codes and formatting markers. Two
+GTA2 `.gxt` files can also be loaded side by side to compare languages. Editing
 is locked by default; the file is only written when you explicitly unlock
 editing and press **Save**.
 
@@ -42,6 +43,8 @@ editing and press **Save**.
   table on save (see below);
 - decode the Japanese GTA2 release's Shift-JIS `.gxt` text and the widely
   circulated Russian fan translation (see below);
+- compare two GTA2 PC `.gxt` files side by side, aligned by key, with differing
+  entries marked (see below);
 - open and edit GTA1/GTA London `.FXT` files, preserving record names, untouched
   records and the file footer (see below), including the Japanese release's
   Shift-JIS text;
@@ -138,6 +141,22 @@ data rather than a formula. Both exports are UTF-8 and contain every entry in
 the file, regardless of the current list filter or search query.
 
 Exporting never changes the source file.
+
+## Comparing two files
+
+Choose **Compare…** in the toolbar to load a second GTA2 PC `.gxt` file — for
+example `e.gxt` next to `j.gxt` to see what the Japanese translation changed.
+The **Compare** tab lists every key that appears in either file, aligned by key
+rather than by position, so a key missing from one file still lines up with its
+counterpart in the other. Each row shows both texts and marks the entries that
+differ with `≠` (identical pairs show `=`). Selecting a row shows both files'
+versions side by side, including each file's language, speaker codes and raw
+code units.
+
+Comparison is read-only and works on GTA2 PC `.gxt` files only; FXT files and
+other formats are rejected. **Close comparison** in the toolbar unloads the
+second file and returns to the normal entries view. The comparison file is
+never written to.
 
 ## Editing text
 

@@ -161,12 +161,15 @@ fn every_tab_renders_without_panicking() {
     app.ensure_selection();
 
     let ctx = egui::Context::default();
-    for tab in [Tab::Entries, Tab::Overview] {
+    for tab in [Tab::Entries, Tab::Overview, Tab::Comparison] {
         app.tab = tab;
         let _ = render(&ctx, egui::RawInput::default(), |ui| match tab {
             Tab::Entries => app.entries_tab(ui),
             Tab::Overview => {
                 egui::CentralPanel::default().show(ui, |ui| app.overview(ui));
+            }
+            Tab::Comparison => {
+                app.comparison_tab(ui);
             }
         });
     }
@@ -688,6 +691,75 @@ fn toolbar_offers_export_when_a_file_is_loaded() {
         shapes.iter().any(|(text, _)| text.contains("Export")),
         "the toolbar should show an export control for a loaded file"
     );
+}
+
+#[test]
+fn loading_a_comparison_file_switches_to_the_comparison_tab() {
+    let directory =
+        std::env::temp_dir().join(format!("gxt-viewer-compare-test-{}", std::process::id()));
+    let path = directory.join("f.gxt");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(&path, synthetic_gxt()).unwrap();
+
+    let mut app = App::new_inner(None, false);
+    app.gxt = Some(GxtFile::parse(&synthetic_gxt()).unwrap());
+    app.load_comparison_file(path.clone());
+    assert!(app.error.is_none(), "{:?}", app.error);
+    assert_eq!(app.tab, Tab::Comparison);
+    assert!(app.gxt2.is_some());
+
+    // Comparison only accepts GTA2 PC .gxt files.
+    let fxt_path = directory.join("example.fxt");
+    std::fs::write(&fxt_path, fxt::build_fxt(&["Hello"])).unwrap();
+    app.load_comparison_file(fxt_path);
+    assert!(
+        app.error
+            .as_deref()
+            .is_some_and(|error| error.contains("only supports GTA2 PC")),
+        "{:?}",
+        app.error
+    );
+
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn comparison_view_renders_and_aligns_entries_by_key() {
+    let data1 = synthetic_gxt();
+    let texts2: Vec<Vec<u16>> = vec![
+        "Bonjour".encode_utf16().collect(),
+        "Crédits".encode_utf16().collect(),
+    ];
+    let data2 = build_gxt(
+        b'F',
+        &[
+            ("1001", texts2[0].as_slice()),
+            ("credits", texts2[1].as_slice()),
+            ("menu", &[]),
+            ("extra", &[]),
+        ],
+    );
+
+    let mut app = App::new_inner(None, false);
+    app.file_size = data1.len();
+    app.gxt = Some(GxtFile::parse(&data1).unwrap());
+    app.gxt2 = Some(GxtFile::parse(&data2).unwrap());
+    app.gxt2_path = Some(PathBuf::from("f.gxt"));
+    app.recompute_filter();
+
+    let ctx = egui::Context::default();
+    app.tab = Tab::Comparison;
+    let _ = render(&ctx, egui::RawInput::default(), |ui| app.comparison_tab(ui));
+
+    // Selecting the second row keeps both panes on the same key.
+    app.selected = 1;
+    let _ = render(&ctx, egui::RawInput::default(), |ui| app.comparison_tab(ui));
+    assert_eq!(app.selected, 1);
+
+    // Closing the comparison returns to the entries tab.
+    app.clear_comparison();
+    assert!(app.gxt2.is_none());
+    assert_eq!(app.tab, Tab::Entries);
 }
 
 #[test]

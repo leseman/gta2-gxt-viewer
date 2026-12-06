@@ -1,5 +1,5 @@
-//! A small, standalone viewer and optional editor for GTA text files: GTA2's PC
-//! `.gxt` format and PlayStation `.fxt` format, plus GTA1 and GTA London `.FXT`.
+//! A GXT/FXT viewer and editor for GTA2's PC `.gxt`, PlayStation `.fxt`,
+//! and GTA1/GTA London `.FXT` formats. Supports EFIGS, Japanese, and Russian text.
 //!
 //! The viewer loads a file chosen by the user, lists its keys and decoded
 //! strings, and shows GTA2's colour and accelerator markers. Editing is locked
@@ -63,7 +63,7 @@ fn main() -> eframe::Result {
     };
 
     eframe::run_native(
-        "GTA GXT/FXT Viewer",
+        "GTA GXT-FXT Editor",
         options,
         Box::new(move |cc| {
             configure_fonts(&cc.egui_ctx);

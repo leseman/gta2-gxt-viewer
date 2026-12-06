@@ -40,6 +40,8 @@ editing and press **Save**.
 - navigate entries with the keyboard and use common shortcuts;
 - open and edit GTA2 PlayStation `.fxt` text files, rebuilding their phrase
   table on save (see below);
+- decode the Japanese GTA2 release's Shift-JIS `.gxt` text and the widely
+  circulated Russian fan translation (see below);
 - open and edit GTA1/GTA London `.FXT` files, preserving record names, untouched
   records and the file footer (see below), including the Japanese release's
   Shift-JIS text;
@@ -193,7 +195,8 @@ A GTA2 GXT file is a small dictionary:
 "TDAT" + u32 byte size + null-terminated UTF-16LE strings
 ```
 
-- The language byte is `E`, `F`, `G`, `I`, `S` or `J`.
+- The language byte is `E`, `F`, `G`, `I`, `S` or `J` in the official releases.
+  The Russian fan translation uses `R`.
 - TKEY entries are 12 bytes each; the size must be a multiple of 12.
 - TDAT offsets are relative to the first byte after the TDAT header.
 - Keys are stored alphabetically.
@@ -209,6 +212,22 @@ A GTA2 GXT file is a small dictionary:
 - Codes `0x40`, `0x5F`, `0x7B` and `0x7C` are not ASCII `@`, `_`, `{` and `|`
   in GTA2's table: they display as `™`, `°`, `❤` and `◯`. The viewer decodes
   and re-encodes them using those glyphs.
+
+### Japanese and Russian text
+
+The Japanese release (`GBLJ`) stores each kanji or kana as its 16-bit
+Shift-JIS (CP932) code instead of using a font index. The viewer decodes those
+units with Windows-31J and writes edited text back as CP932 pairs, so Japanese
+`.gxt` files display and save correctly. A bundled Noto Sans JP fallback makes
+the text visible even when no Japanese system font is installed.
+
+The Russian fan translation (`GBLR`) does not use an official code page. Its
+dialogue strings contain bytes `0xB2`–`0xF3`, which the patch's font maps to
+Cyrillic letters in Russian keyboard (JCUKEN) order. Its menu strings (keys
+starting with `netui`, plus `credits`) are plain Windows-1251 bytes instead.
+The viewer recognises both cases per entry, decodes them to Unicode, and
+re-encodes edited entries with the same scheme. This is a best-effort decode of
+a community patch rather than a documented GTA2 format.
 
 To keep malformed or hostile files from exhausting memory, the viewer refuses
 files larger than 64 MiB, more than 100,000 entries, strings longer than 64K

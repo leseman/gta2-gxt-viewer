@@ -110,9 +110,14 @@ Formatting markers:
       against the shipped `GTA1-JAPANESE.FXT`.
 - [x] Bundled Noto Sans JP as a fallback for proportional and monospace text,
       so Japanese GTA2 text and editor input render without system fonts.
+- [x] Japanese GTA2 `.gxt` support: 16-bit Shift-JIS (CP932) units decoded to
+      Unicode and re-encoded on save. Verified against the shipped `j.gxt`.
+- [x] Russian GTA2 fan translation support: keyboard-order dialogue glyphs and
+      Windows-1251 menu strings decoded per entry and re-encoded on save.
+      Verified against the supplied `r.gxt`.
+- [ ] Decide whether `kanji.dat` needs to be read. The GXT text already stores
+      the Shift-JIS codes, so the viewer does not currently require it.
 - [ ] Validate GTA1/GTA London editing against extracted shipped `.FXT` files.
-- [ ] Japanese GTA2: inspect the Japanese release's `j.gxt` and its `kanji.dat`
-      font data, and decide how the viewer should handle them.
 - [ ] README screenshots.
 - [x] Keyboard navigation in the entry list, with open/save/search shortcuts.
 - [x] GitHub publication: code-only, no game data, no built binaries.

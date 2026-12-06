@@ -16,6 +16,14 @@
 //! follows the GTA III table for accented EFIGS characters. Some strings in
 //! the language files contain direct Unicode code points instead, so values
 //! outside the table are decoded as Unicode.
+//!
+//! Two non-EFIGS encodings are recognised from the language byte:
+//!
+//! - Japanese (`GBLJ`) stores each Shift-JIS (CP932) character as its 16-bit
+//!   code, so a unit at or above 0x100 is decoded as a CP932 pair.
+//! - Russian (`GBLR`) is a fan translation. Its dialogue uses a custom glyph
+//!   order that follows the Russian keyboard layout, while its menu strings
+//!   (`netui*` and `credits`) use Windows-1251 bytes.
 
 /// Size of one TKEY record.
 pub const TKEY_ENTRY_SIZE: usize = 12;
@@ -59,6 +67,7 @@ pub enum GxtLanguage {
     Italian,
     Spanish,
     Japanese,
+    Russian,
     Other(char),
 }
 
@@ -71,6 +80,7 @@ impl GxtLanguage {
             b'I' => Self::Italian,
             b'S' => Self::Spanish,
             b'J' => Self::Japanese,
+            b'R' => Self::Russian,
             other => Self::Other(other as char),
         }
     }
@@ -83,6 +93,7 @@ impl GxtLanguage {
             Self::Italian => 'I',
             Self::Spanish => 'S',
             Self::Japanese => 'J',
+            Self::Russian => 'R',
             Self::Other(code) => code,
         }
     }
@@ -95,10 +106,53 @@ impl GxtLanguage {
             Self::Italian => "Italian",
             Self::Spanish => "Spanish",
             Self::Japanese => "Japanese",
+            Self::Russian => "Russian",
             Self::Other(_) => "Unknown",
         }
     }
 }
+
+/// How the 16-bit units of a GTA2 GXT string are interpreted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GxtTextCodec {
+    /// Official EFIGS files and anything else that uses GTA2's character table.
+    Efigs,
+    /// Japanese release text, stored as 16-bit Shift-JIS (CP932) codes.
+    Japanese,
+    /// Russian fan translation dialogue, using the keyboard-order glyph map.
+    RussianKeyboard,
+    /// Russian fan translation menu text, stored as Windows-1251 bytes.
+    RussianCp1251,
+}
+
+impl GxtTextCodec {
+    /// Pick the codec for one entry. Only the Russian fan translation varies
+    /// within a file; every other language uses a single scheme.
+    pub fn for_entry(language: GxtLanguage, key: &str) -> Self {
+        match language {
+            GxtLanguage::Japanese => Self::Japanese,
+            GxtLanguage::Russian => {
+                if key.eq_ignore_ascii_case("credits")
+                    || key
+                        .get(..5)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("netui"))
+                {
+                    Self::RussianCp1251
+                } else {
+                    Self::RussianKeyboard
+                }
+            }
+            _ => Self::Efigs,
+        }
+    }
+}
+
+/// Letters in Russian keyboard (JCUKEN) order, which is also the glyph order
+/// used by the Russian GTA2 fan translation for codes 0xB2..=0xF3.
+const RUSSIAN_KEYBOARD_ORDER: [char; 33] = [
+    'й', 'ц', 'у', 'к', 'е', 'н', 'г', 'ш', 'щ', 'з', 'х', 'ъ', 'ф', 'ы', 'в', 'а', 'п', 'р', 'о',
+    'л', 'д', 'ж', 'э', 'я', 'ч', 'с', 'м', 'и', 'т', 'ь', 'б', 'ю', 'ё',
+];
 
 /// A leading speaker/icon code found at the start of a dialogue string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,12 +269,12 @@ impl GxtEntry {
     }
 
     /// Encode the entry's current text, keeping its speaker prefix.
-    pub fn encoded_units(&self) -> Result<Vec<u16>, String> {
+    pub fn encoded_units(&self, codec: GxtTextCodec) -> Result<Vec<u16>, String> {
         let mut units = Vec::new();
         if let Some(speaker) = self.speaker {
             units.push(speaker.code);
         }
-        units.extend(encode_text(&self.text)?);
+        units.extend(encode_text_with(&self.text, codec)?);
         Ok(units)
     }
 }
@@ -329,7 +383,8 @@ impl GxtFile {
             let allowed_units = remaining_units.min(limits.max_string_units);
             let (raw_units, _consumed) = read_string(tdat_data, offset as usize, allowed_units)?;
             total_text_units += raw_units.len();
-            let (speaker, text) = decode_units(&raw_units);
+            let codec = GxtTextCodec::for_entry(language, &key);
+            let (speaker, text) = decode_units(&raw_units, codec);
 
             entries.push(GxtEntry {
                 key,
@@ -389,7 +444,8 @@ impl GxtFile {
 
             let encoded;
             let units = if modified.contains(&index) {
-                encoded = entry.encoded_units()?;
+                let codec = GxtTextCodec::for_entry(self.language, &entry.key);
+                encoded = entry.encoded_units(codec)?;
                 encoded.as_slice()
             } else {
                 entry.raw_units.as_slice()
@@ -516,7 +572,7 @@ fn read_string(data: &[u8], offset: usize, max_units: usize) -> Result<(Vec<u16>
     Ok((units, position - offset))
 }
 
-fn decode_units(units: &[u16]) -> (Option<GxtSpeaker>, String) {
+fn decode_units(units: &[u16], codec: GxtTextCodec) -> (Option<GxtSpeaker>, String) {
     let mut text = String::new();
     let mut speaker = None;
     let mut start = 0;
@@ -529,12 +585,64 @@ fn decode_units(units: &[u16]) -> (Option<GxtSpeaker>, String) {
     }
 
     for unit in &units[start..] {
-        if let Some(ch) = decode_unit(*unit) {
+        if let Some(ch) = decode_unit_with(*unit, codec) {
             text.push(ch);
         }
     }
 
     (speaker, text)
+}
+
+fn decode_unit_with(code: u16, codec: GxtTextCodec) -> Option<char> {
+    match codec {
+        GxtTextCodec::Efigs => decode_unit(code),
+        GxtTextCodec::Japanese => {
+            if code >= 0x100 && !is_speaker_code(code) {
+                decode_shift_jis_unit(code).or_else(|| decode_unit(code))
+            } else {
+                decode_unit(code)
+            }
+        }
+        GxtTextCodec::RussianKeyboard => {
+            decode_russian_keyboard(code).or_else(|| decode_unit(code))
+        }
+        GxtTextCodec::RussianCp1251 => decode_russian_cp1251(code).or_else(|| decode_unit(code)),
+    }
+}
+
+/// Decode a unit that holds one two-byte Shift-JIS (CP932) character.
+fn decode_shift_jis_unit(code: u16) -> Option<char> {
+    let bytes = [(code >> 8) as u8, (code & 0xFF) as u8];
+    let (decoded, _, had_errors) = encoding_rs::SHIFT_JIS.decode(&bytes);
+    if had_errors {
+        return None;
+    }
+    let mut chars = decoded.chars();
+    let ch = chars.next()?;
+    chars.next().is_none().then_some(ch)
+}
+
+/// Decode one byte of the Russian fan translation's keyboard-order glyph map.
+fn decode_russian_keyboard(code: u16) -> Option<char> {
+    match code {
+        0xB2..=0xD2 => RUSSIAN_KEYBOARD_ORDER[(code - 0xB2) as usize]
+            .to_uppercase()
+            .next(),
+        0xD3..=0xF3 => Some(RUSSIAN_KEYBOARD_ORDER[(code - 0xD3) as usize]),
+        _ => None,
+    }
+}
+
+/// Decode one Windows-1251 byte used by the Russian fan translation's menus.
+fn decode_russian_cp1251(code: u16) -> Option<char> {
+    let byte = [u8::try_from(code).ok()?];
+    let (decoded, _, had_errors) = encoding_rs::WINDOWS_1251.decode(&byte);
+    if had_errors {
+        return None;
+    }
+    let mut chars = decoded.chars();
+    let ch = chars.next()?;
+    chars.next().is_none().then_some(ch)
 }
 
 fn is_speaker_code(code: u16) -> bool {
@@ -585,17 +693,17 @@ pub fn decode_unit(code: u16) -> Option<char> {
     ch.or(Some(char::REPLACEMENT_CHARACTER))
 }
 
-/// Encode editable text using GTA2's compact character table where possible.
+/// Encode editable text using the codec selected for the entry being edited.
 ///
 /// The reverse mapping matters: characters such as `é` must become the single
 /// code `0x9E`, not a direct Unicode value, so the game displays them correctly.
 /// Characters the format cannot represent round-trip are rejected instead of
 /// being silently corrupted.
-pub fn encode_text(text: &str) -> Result<Vec<u16>, String> {
+pub fn encode_text_with(text: &str, codec: GxtTextCodec) -> Result<Vec<u16>, String> {
     let mut units = Vec::with_capacity(text.len());
 
     for (position, ch) in text.chars().enumerate() {
-        let unit = encode_unit(ch).ok_or_else(|| {
+        let unit = encode_unit_with(ch, codec).ok_or_else(|| {
             format!(
                 "Character {ch:?} at position {} cannot be stored in a GTA2 GXT file.",
                 position + 1
@@ -605,6 +713,61 @@ pub fn encode_text(text: &str) -> Result<Vec<u16>, String> {
     }
 
     Ok(units)
+}
+
+fn encode_unit_with(ch: char, codec: GxtTextCodec) -> Option<u16> {
+    match codec {
+        GxtTextCodec::Efigs => encode_unit(ch),
+        GxtTextCodec::Japanese => {
+            // Keep ASCII, control codes and the shared EFIGS table as-is; only
+            // fall back to a two-byte CP932 code for everything else.
+            if let Some(unit) = encode_unit(ch).filter(|unit| *unit < 0x100) {
+                return Some(unit);
+            }
+            encode_shift_jis_unit(ch)
+        }
+        GxtTextCodec::RussianKeyboard => {
+            if let Some(unit) = encode_unit(ch).filter(|unit| *unit < 0x80) {
+                return Some(unit);
+            }
+            encode_russian_keyboard(ch)
+        }
+        GxtTextCodec::RussianCp1251 => {
+            if let Some(unit) = encode_unit(ch).filter(|unit| *unit < 0x80) {
+                return Some(unit);
+            }
+            encode_russian_cp1251(ch)
+        }
+    }
+}
+
+fn encode_shift_jis_unit(ch: char) -> Option<u16> {
+    let mut buffer = [0u8; 4];
+    let text = ch.encode_utf8(&mut buffer);
+    let (bytes, _, had_errors) = encoding_rs::SHIFT_JIS.encode(text);
+    if had_errors || bytes.len() != 2 {
+        return None;
+    }
+    Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
+fn encode_russian_keyboard(ch: char) -> Option<u16> {
+    let lower = ch.to_lowercase().next()?;
+    let index = RUSSIAN_KEYBOARD_ORDER
+        .iter()
+        .position(|candidate| *candidate == lower)?;
+    let base = if ch.is_uppercase() { 0xB2 } else { 0xD3 };
+    Some(base + index as u16)
+}
+
+fn encode_russian_cp1251(ch: char) -> Option<u16> {
+    let mut buffer = [0u8; 4];
+    let text = ch.encode_utf8(&mut buffer);
+    let (bytes, _, had_errors) = encoding_rs::WINDOWS_1251.encode(text);
+    if had_errors || bytes.len() != 1 {
+        return None;
+    }
+    Some(bytes[0] as u16)
 }
 
 fn encode_unit(ch: char) -> Option<u16> {
@@ -993,6 +1156,7 @@ mod tests {
             (b'I', "Italian"),
             (b'S', "Spanish"),
             (b'J', "Japanese"),
+            (b'R', "Russian"),
         ] {
             let language = GxtLanguage::from_byte(byte);
             assert_eq!(language.label(), label);
@@ -1002,17 +1166,84 @@ mod tests {
 
     #[test]
     fn encodes_editable_text_with_the_gta2_table() {
+        let encode = |text| encode_text_with(text, GxtTextCodec::Efigs);
         let text = "Café ™ [x] ° ❤ ◯\n#highlight# &Join";
-        let units = encode_text(text).expect("all characters are representable");
+        let units = encode(text).expect("all characters are representable");
         let decoded: String = units.iter().filter_map(|unit| decode_unit(*unit)).collect();
         assert_eq!(decoded, text);
         assert!(units.contains(&0x009E), "é should use the compact table");
 
-        assert!(encode_text("@").is_err());
-        assert!(encode_text("_").is_err());
-        assert!(encode_text("{").is_err());
-        assert!(encode_text("A\0B").is_err());
-        assert!(encode_text("😀").is_err());
+        assert!(encode("@").is_err());
+        assert!(encode("_").is_err());
+        assert!(encode("{").is_err());
+        assert!(encode("A\0B").is_err());
+        assert!(encode("😀").is_err());
+    }
+
+    #[test]
+    fn decodes_and_encodes_japanese_shift_jis_units() {
+        // "あ" is 0x82A0 and "苦" is 0x8BEA in Shift-JIS.
+        let data = build_gxt(b'J', &[("1001", &[0x2179, 0x0041, 0x82A0, 0x8BEA])]);
+        let mut gxt = GxtFile::parse(&data).unwrap();
+        assert_eq!(gxt.language, GxtLanguage::Japanese);
+        assert_eq!(gxt.entries[0].text, "Aあ苦");
+        assert_eq!(
+            GxtTextCodec::for_entry(gxt.language, &gxt.entries[0].key),
+            GxtTextCodec::Japanese
+        );
+
+        gxt.entries[0].text = "Aあ苦い".to_string();
+        let mut modified = std::collections::BTreeSet::new();
+        modified.insert(0);
+        let rebuilt = gxt.to_bytes(&modified).unwrap();
+        let reparsed = GxtFile::parse(&rebuilt).unwrap();
+        assert_eq!(reparsed.entries[0].text, "Aあ苦い");
+        assert_eq!(
+            reparsed.entries[0].raw_units,
+            vec![0x2179, 0x0041, 0x82A0, 0x8BEA, 0x82A2]
+        );
+
+        assert!(encode_text_with("あ", GxtTextCodec::Japanese).is_ok());
+        assert!(encode_text_with("😀", GxtTextCodec::Japanese).is_err());
+    }
+
+    #[test]
+    fn decodes_and_encodes_the_russian_fan_translation() {
+        // Dialogue uses the keyboard-order glyph map: 0xC2 0xE4 0xEE 0xE1
+        // 0xD7 0xEF spells "Привет". Menu strings use Windows-1251;
+        // "Отмена" is 0xCE 0xF2 0xEC 0xE5 0xED 0xE0.
+        let data = build_gxt(
+            b'R',
+            &[
+                ("1001", &[0x00C2, 0x00E4, 0x00EE, 0x00E1, 0x00D7, 0x00EF]),
+                ("netui03", &[0x00CE, 0x00F2, 0x00EC, 0x00E5, 0x00ED, 0x00E0]),
+            ],
+        );
+        let mut gxt = GxtFile::parse(&data).unwrap();
+        assert_eq!(gxt.language, GxtLanguage::Russian);
+        assert_eq!(gxt.entries[0].text, "Привет");
+        assert_eq!(gxt.entries[1].text, "Отмена");
+        assert_eq!(
+            GxtTextCodec::for_entry(gxt.language, "1001"),
+            GxtTextCodec::RussianKeyboard
+        );
+        assert_eq!(
+            GxtTextCodec::for_entry(gxt.language, "netui03"),
+            GxtTextCodec::RussianCp1251
+        );
+
+        gxt.entries[0].text = "Привет, мир!".to_string();
+        gxt.entries[1].text = "Отмена!".to_string();
+        let mut modified = std::collections::BTreeSet::new();
+        modified.insert(0);
+        modified.insert(1);
+        let rebuilt = gxt.to_bytes(&modified).unwrap();
+        let reparsed = GxtFile::parse(&rebuilt).unwrap();
+        assert_eq!(reparsed.entries[0].text, "Привет, мир!");
+        assert_eq!(reparsed.entries[1].text, "Отмена!");
+
+        assert!(encode_text_with("Ёж", GxtTextCodec::RussianKeyboard).is_ok());
+        assert!(encode_text_with("☃", GxtTextCodec::RussianKeyboard).is_err());
     }
 
     #[test]
@@ -1056,5 +1287,66 @@ mod tests {
             reparsed.entries[1].offset,
             reparsed.entries[0].raw_units.len() as u32 * 2 + 2
         );
+    }
+
+    /// Local regression check: set `GTA2_JAPANESE_GXT` to the shipped Japanese
+    /// file to verify that every string decodes to Japanese and re-encodes to
+    /// exactly the same units.
+    #[test]
+    fn decodes_a_shipped_japanese_gxt_when_one_is_available() {
+        let Ok(path) = std::env::var("GTA2_JAPANESE_GXT") else {
+            return;
+        };
+        let Ok(data) = std::fs::read(path) else {
+            return;
+        };
+        let gxt = GxtFile::parse(&data).unwrap();
+        assert_eq!(gxt.language, GxtLanguage::Japanese);
+        assert!(gxt
+            .entries
+            .iter()
+            .any(|entry| entry.text.contains("ヤクザ")));
+        for entry in &gxt.entries {
+            let codec = GxtTextCodec::for_entry(gxt.language, &entry.key);
+            assert_eq!(
+                entry.encoded_units(codec).unwrap(),
+                entry.raw_units,
+                "entry {} did not round-trip",
+                entry.key
+            );
+        }
+    }
+
+    /// Local regression check: set `GTA2_RUSSIAN_GXT` to the Russian fan
+    /// translation to verify the keyboard-order dialogue and Windows-1251
+    /// menu strings both decode and re-encode exactly.
+    #[test]
+    fn decodes_a_shipped_russian_gxt_when_one_is_available() {
+        let Ok(path) = std::env::var("GTA2_RUSSIAN_GXT") else {
+            return;
+        };
+        let Ok(data) = std::fs::read(path) else {
+            return;
+        };
+        let gxt = GxtFile::parse(&data).unwrap();
+        assert_eq!(gxt.language, GxtLanguage::Russian);
+        assert!(gxt
+            .entries
+            .iter()
+            .any(|entry| entry.text.contains("Превосходно")));
+        assert!(gxt.entries.iter().any(|entry| entry.text == "Отмена"));
+        for entry in &gxt.entries {
+            let codec = GxtTextCodec::for_entry(gxt.language, &entry.key);
+            match entry.encoded_units(codec) {
+                Ok(units) => assert_eq!(
+                    units, entry.raw_units,
+                    "entry {} did not round-trip",
+                    entry.key
+                ),
+                // One entry ends with GTA2's undefined 0x7D code, which the
+                // EFIGS table already renders as a replacement character.
+                Err(_) => assert!(entry.text.contains(char::REPLACEMENT_CHARACTER)),
+            }
+        }
     }
 }

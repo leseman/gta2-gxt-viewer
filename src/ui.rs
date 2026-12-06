@@ -4,7 +4,7 @@ use crate::app::{is_numeric_key, App, EntryFilter, SourceKind, Tab};
 use crate::export::ExportFormat;
 use crate::fxt;
 use crate::gta1fxt::{self, Gta1Info};
-use crate::gxt::{self, styled_runs, GxtEntry};
+use crate::gxt::{self, styled_runs, GxtEntry, GxtTextCodec};
 use crate::storage::{backup_dir, backup_file, format_bytes};
 use eframe::egui::{self, Color32, FontId, RichText, Stroke};
 use std::path::PathBuf;
@@ -618,7 +618,12 @@ impl App {
                     &entry.text,
                     self.gta1_info.as_ref().is_some_and(Gta1Info::is_japanese),
                 ),
-                SourceKind::Gxt => gxt::encode_text(&entry.text).map(|_| ()),
+                SourceKind::Gxt => {
+                    let codec = self.gxt.as_ref().map_or(GxtTextCodec::Efigs, |gxt| {
+                        GxtTextCodec::for_entry(gxt.language, &entry.key)
+                    });
+                    gxt::encode_text_with(&entry.text, codec).map(|_| ())
+                }
             };
             match validation {
                 Ok(()) => {

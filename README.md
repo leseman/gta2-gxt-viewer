@@ -144,21 +144,27 @@ Exporting never changes the source file.
 
 ## Comparing two files
 
-Choose **Compare…** in the toolbar to load a second GTA2 PC `.gxt` file — for
-example `e.gxt` next to `j.gxt` to see what the Japanese translation changed.
-The **Compare** tab lists every key that appears in either file, aligned by key
-rather than by position, so a key missing from one file still lines up with its
-counterpart in the other. Each row shows both texts and marks the entries that
-differ with `≠` (identical pairs show `=`). Selecting a row shows both files'
-versions side by side, including each file's language, speaker codes and raw
-code units.
+Choose **Compare…** in the toolbar to load a second file — for example `e.gxt`
+next to `j.gxt` to see what the Japanese translation changed, or the English
+`AMERICAN.FXT` next to a translated GTA1/London `.FXT`. All three formats the
+viewer opens can be compared, but only against the same format: a `.gxt` pairs
+with a `.gxt`, a PS1 `.fxt` with another PS1 `.fxt`, and a GTA1 `.FXT` with
+another GTA1 `.FXT` (keys from different games' formats do not correspond).
+PS1 `.fxt` files do not store key names — entries are aligned by position, so
+comparing files from different game versions can silently misalign.
 
-Comparison is read-only and works on GTA2 PC `.gxt` files only; the **Compare…**
-button is disabled until a `.gxt` file is loaded. While a comparison is loaded,
-the **Entries** tab keeps working on the primary file, so you can unlock
-editing and change its text as usual — the comparison file itself is never
-edited or written to. **Close comparison** in the toolbar unloads the second
-file.
+The **Compare** tab lists every key that appears in either file, aligned by key
+rather than by position where keys exist, so a key missing from one file still
+lines up with its counterpart in the other. Each row shows both texts and marks
+the entries that differ with `≠` (identical pairs show `=`). Selecting a row
+shows both files' versions side by side, including each file's format/language,
+speaker codes and raw code units.
+
+Comparison is read-only; the **Compare…** button is disabled until a file is
+loaded. While a comparison is loaded, the **Entries** tab keeps working on the
+primary file, so you can unlock editing and change its text as usual — the
+comparison file itself is never edited or written to. **Close comparison** in
+the toolbar unloads the second file.
 
 ## Editing text
 

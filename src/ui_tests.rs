@@ -707,15 +707,90 @@ fn loading_a_comparison_file_switches_to_the_comparison_tab() {
     assert!(app.error.is_none(), "{:?}", app.error);
     assert_eq!(app.tab, Tab::Comparison);
     assert!(app.gxt2.is_some());
+    assert_eq!(app.gxt2_format, SourceKind::Gxt);
 
-    // Comparison only accepts GTA2 PC .gxt files.
+    // A comparison file must be the same format as the loaded file: a PS1
+    // FXT cannot be compared against a PC GXT.
     let fxt_path = directory.join("example.fxt");
     std::fs::write(&fxt_path, fxt::build_fxt(&["Hello"])).unwrap();
     app.load_comparison_file(fxt_path);
     assert!(
         app.error
             .as_deref()
-            .is_some_and(|error| error.contains("only supports GTA2 PC")),
+            .is_some_and(|error| error.contains("same format")),
+        "{:?}",
+        app.error
+    );
+    assert!(app.gxt2.is_some(), "the failed load must keep the old pair");
+
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn fxt_files_can_be_compared_with_the_same_format() {
+    let directory = std::env::temp_dir().join(format!(
+        "gxt-viewer-compare-fxt-test-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+
+    // GTA1 FXT: keys are stored inline, so two language files align by key.
+    let gta1_path = directory.join("AMERICAN.FXT");
+    std::fs::write(
+        &gta1_path,
+        gta1fxt::build_fxt(&[("1001", "Original text"), ("MENU", "&Options")]),
+    )
+    .unwrap();
+    let gta1_japanese_path = directory.join("JAPANESE.FXT");
+    std::fs::write(
+        &gta1_japanese_path,
+        gta1fxt::build_fxt(&[("1001", "Translated text"), ("MENU", "&Options")]),
+    )
+    .unwrap();
+
+    let mut app = App::new_inner(None, false);
+    app.load_path(gta1_path);
+    assert!(app.error.is_none(), "{:?}", app.error);
+    assert_eq!(app.format, SourceKind::Gta1Fxt);
+
+    app.load_comparison_file(gta1_japanese_path);
+    assert!(app.error.is_none(), "{:?}", app.error);
+    assert_eq!(app.gxt2_format, SourceKind::Gta1Fxt);
+    assert_eq!(app.tab, Tab::Comparison);
+
+    let ctx = egui::Context::default();
+    let _ = render(&ctx, egui::RawInput::default(), |ui| app.comparison_tab(ui));
+
+    // PS1 FXT: keys are positional, so files with the same string count
+    // align one-to-one.
+    let ps1_path = directory.join("GENERIC.FXT");
+    std::fs::write(&ps1_path, fxt::build_fxt(&["Drive fast", "Time up"])).unwrap();
+    let ps1_other_path = directory.join("OTHER.FXT");
+    std::fs::write(
+        &ps1_other_path,
+        fxt::build_fxt(&["Rasen schnell", "Zeit aus"]),
+    )
+    .unwrap();
+
+    let mut app = App::new_inner(None, false);
+    app.load_path(ps1_path);
+    assert!(app.error.is_none(), "{:?}", app.error);
+    assert_eq!(app.format, SourceKind::PsxFxt);
+
+    app.load_comparison_file(ps1_other_path);
+    assert!(app.error.is_none(), "{:?}", app.error);
+    assert_eq!(app.gxt2_format, SourceKind::PsxFxt);
+    let _ = render(&ctx, egui::RawInput::default(), |ui| app.comparison_tab(ui));
+
+    // Cross-format pairs are rejected: a GTA1 FXT cannot be compared
+    // against a PC GXT.
+    let gxt_path = directory.join("e.gxt");
+    std::fs::write(&gxt_path, synthetic_gxt()).unwrap();
+    app.load_comparison_file(gxt_path);
+    assert!(
+        app.error
+            .as_deref()
+            .is_some_and(|error| error.contains("same format")),
         "{:?}",
         app.error
     );

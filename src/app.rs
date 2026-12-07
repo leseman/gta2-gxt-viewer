@@ -58,9 +58,11 @@ pub(crate) struct App {
     /// Extra metadata when the file is a GTA1/GTA London FXT file.
     pub(crate) gta1_info: Option<Gta1Info>,
     pub(crate) gxt: Option<GxtFile>,
-    /// Second file for comparison mode (only GXT files supported).
+    /// Second file for comparison mode (same format as the primary file).
     pub(crate) gxt2: Option<GxtFile>,
     pub(crate) gxt2_path: Option<PathBuf>,
+    /// What kind of file `gxt2` was parsed from.
+    pub(crate) gxt2_format: SourceKind,
     pub(crate) error: Option<String>,
     pub(crate) notice: Option<String>,
     pub(crate) tab: Tab,
@@ -100,6 +102,7 @@ impl App {
             gxt: None,
             gxt2: None,
             gxt2_path: None,
+            gxt2_format: SourceKind::Gxt,
             error: None,
             notice: None,
             tab: Tab::Entries,
@@ -591,7 +594,13 @@ impl App {
         }
     }
 
-    /// Load a second file for comparison (only GXT files supported).
+    /// Load a second file for comparison.
+    ///
+    /// Any format the viewer can open is accepted, but the comparison file
+    /// must be the same format as the loaded file: GTA2 PC `.gxt` pairs with
+    /// `.gxt`, GTA2 PS1 `.fxt` with `.fxt`, and GTA1/GTA London `.FXT` with
+    /// `.FXT`. Keys from different games' formats do not correspond, so mixed
+    /// pairs are rejected. The comparison itself is read-only.
     pub(crate) fn load_comparison_file(&mut self, path: PathBuf) {
         let Ok(data) = read_file_limited(&path, MAX_FILE_SIZE) else {
             self.error = Some(format!(
@@ -601,21 +610,50 @@ impl App {
             return;
         };
 
-        if !data.starts_with(b"GBL") {
-            self.error = Some("Comparison view only supports GTA2 PC .gxt files.".to_string());
+        if self.gxt.is_none() {
+            self.error =
+                Some("Load a .gxt or .fxt file before loading a comparison file.".to_string());
             return;
         }
 
-        let Ok(gxt) = GxtFile::parse(&data) else {
-            self.error = Some("Could not parse comparison file as .gxt.".to_string());
-            return;
+        // Same format sniffing as load_path: PS1 FXT starts with TKEY,
+        // PC GXT with GBL, everything else is tried as GTA1 FXT.
+        let parsed = if data.starts_with(b"TKEY") {
+            fxt::parse(&data).map(|(gxt, _info)| (gxt, SourceKind::PsxFxt))
+        } else if data.starts_with(b"GBL") {
+            GxtFile::parse(&data).map(|gxt| (gxt, SourceKind::Gxt))
+        } else {
+            gta1fxt::parse(&data).map(|(gxt, _info)| (gxt, SourceKind::Gta1Fxt))
         };
+
+        let (gxt, format) = match parsed {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                self.error = Some(
+                    "Could not parse the comparison file as GTA2 GXT, GTA2 PS1 FXT, \
+                     or GTA1/GTA London FXT."
+                        .to_string(),
+                );
+                return;
+            }
+        };
+
+        if format != self.format {
+            self.error = Some(format!(
+                "The comparison file must be the same format as the loaded file: \
+                 expected {}, found {}.",
+                format_name(self.format),
+                format_name(format),
+            ));
+            return;
+        }
 
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
         self.gxt2 = Some(gxt);
+        self.gxt2_format = format;
         self.gxt2_path = Some(path);
         self.tab = Tab::Comparison;
         self.notice = Some(format!(
@@ -627,8 +665,18 @@ impl App {
     pub(crate) fn clear_comparison(&mut self) {
         self.gxt2 = None;
         self.gxt2_path = None;
+        self.gxt2_format = SourceKind::Gxt;
         if self.tab == Tab::Comparison {
             self.tab = Tab::Entries;
         }
+    }
+}
+
+/// Human-readable name for a file format, used in error messages.
+fn format_name(kind: SourceKind) -> &'static str {
+    match kind {
+        SourceKind::Gxt => "GTA2 GXT",
+        SourceKind::PsxFxt => "GTA2 PS1 FXT",
+        SourceKind::Gta1Fxt => "GTA1/GTA London FXT",
     }
 }

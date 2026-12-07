@@ -2,8 +2,8 @@
 
 use super::empty_state;
 use super::widgets::{entry_row, is_credits_key, text_job, ROW_HEIGHT, SPEAKER_COLOUR};
-use crate::app::App;
-use crate::gxt::{GxtEntry, GxtFile};
+use crate::app::{App, SourceKind};
+use crate::gxt::{GxtEntry, GxtFile, GxtLanguage};
 use eframe::egui::{self, Color32, FontId, RichText};
 
 impl App {
@@ -135,11 +135,11 @@ impl App {
             ui.label(RichText::new(format!("row {} of {}", row + 1, all_keys.len())).weak());
         });
 
-        let language1 = gxt1.language.label();
-        let language2 = gxt2.language.label();
+        let label1 = source_label(self.format, gxt1);
+        let label2 = source_label(self.gxt2_format, gxt2);
 
         ui.columns(2, |columns| {
-            columns[0].label(RichText::new(format!("Primary — {language1}")).strong());
+            columns[0].label(RichText::new(format!("Primary — {label1}")).strong());
             if let Some(entry) = entry1 {
                 comparison_entry_header(&mut columns[0], entry);
                 comparison_text_view(&mut columns[0], entry);
@@ -147,7 +147,7 @@ impl App {
                 columns[0].label(RichText::new("No entry in primary file.").weak());
             }
 
-            columns[1].label(RichText::new(format!("Comparison — {language2}")).strong());
+            columns[1].label(RichText::new(format!("Comparison — {label2}")).strong());
             if let Some(entry) = entry2 {
                 comparison_entry_header(&mut columns[1], entry);
                 comparison_text_view(&mut columns[1], entry);
@@ -307,4 +307,20 @@ pub(crate) fn comparison_text_view(ui: &mut egui::Ui, entry: &GxtEntry) {
             ui.add(egui::Label::new(job).selectable(true).wrap());
         }
     });
+}
+
+/// Label for one comparison column: the language for GXT files, the format
+/// name (plus language, where it is known) for FXT files.
+fn source_label(format: SourceKind, gxt: &GxtFile) -> String {
+    match format {
+        SourceKind::Gxt => gxt.language.label().to_string(),
+        SourceKind::Gta1Fxt => {
+            if gxt.language == GxtLanguage::Japanese {
+                "GTA1 FXT — Japanese".to_string()
+            } else {
+                "GTA1 FXT".to_string()
+            }
+        }
+        SourceKind::PsxFxt => "GTA2 PS1 FXT".to_string(),
+    }
 }

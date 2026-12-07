@@ -33,7 +33,13 @@ impl App {
                 if ui.button("Load").clicked() || entered {
                     load_requested = true;
                 }
-                if ui.button("Compare…").clicked() {
+                let compare = ui
+                    .add_enabled(
+                        self.format == SourceKind::Gxt && self.gxt.is_some(),
+                        egui::Button::new("Compare…"),
+                    )
+                    .on_disabled_hover_text("Load a GTA2 .gxt file first.");
+                if compare.clicked() {
                     compare_requested = true;
                 }
                 if self.gxt2.is_some() && ui.button("Close comparison").clicked() {

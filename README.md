@@ -153,10 +153,12 @@ differ with `≠` (identical pairs show `=`). Selecting a row shows both files'
 versions side by side, including each file's language, speaker codes and raw
 code units.
 
-Comparison is read-only and works on GTA2 PC `.gxt` files only; FXT files and
-other formats are rejected. **Close comparison** in the toolbar unloads the
-second file and returns to the normal entries view. The comparison file is
-never written to.
+Comparison is read-only and works on GTA2 PC `.gxt` files only; the **Compare…**
+button is disabled until a `.gxt` file is loaded. While a comparison is loaded,
+the **Entries** tab keeps working on the primary file, so you can unlock
+editing and change its text as usual — the comparison file itself is never
+edited or written to. **Close comparison** in the toolbar unloads the second
+file.
 
 ## Editing text
 

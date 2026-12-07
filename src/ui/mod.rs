@@ -12,21 +12,22 @@ use crate::app::{App, Tab};
 use eframe::egui;
 
 impl App {
+    /// The Entries tab: the primary file's entry list and detail pane.
+    ///
+    /// Shown whether or not a comparison file is loaded, so the primary file
+    /// stays editable while comparing. The comparison itself lives on the
+    /// separate Compare tab and is always read-only.
     pub(crate) fn entries_tab(&mut self, ui: &mut egui::Ui) {
-        if self.gxt2.is_some() {
-            self.comparison_tab(ui);
-        } else {
-            egui::Panel::left("entry-list")
-                .resizable(true)
-                .default_size(330.0)
-                .show(ui, |ui| self.entry_list(ui));
+        egui::Panel::left("entry-list")
+            .resizable(true)
+            .default_size(330.0)
+            .show(ui, |ui| self.entry_list(ui));
 
-            egui::CentralPanel::default().show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.entry_detail(ui));
-            });
-        }
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| self.entry_detail(ui));
+        });
     }
 }
 

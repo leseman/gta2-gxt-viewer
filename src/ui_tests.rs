@@ -756,6 +756,18 @@ fn comparison_view_renders_and_aligns_entries_by_key() {
     let _ = render(&ctx, egui::RawInput::default(), |ui| app.comparison_tab(ui));
     assert_eq!(app.selected, 1);
 
+    // The Entries tab stays available while a comparison is loaded, so the
+    // primary file remains editable; the comparison file is never edited.
+    app.locked = false;
+    app.tab = Tab::Entries;
+    let _ = render(&ctx, egui::RawInput::default(), |ui| app.entries_tab(ui));
+    app.set_entry_text(0, "Edited while comparing".to_string());
+    assert!(app.has_unsaved_changes());
+    assert!(app
+        .gxt2
+        .as_ref()
+        .is_some_and(|gxt2| gxt2.entries[0].text == "Bonjour"));
+
     // Closing the comparison returns to the entries tab.
     app.clear_comparison();
     assert!(app.gxt2.is_none());

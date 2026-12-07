@@ -611,10 +611,16 @@ impl App {
             return;
         };
 
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
         self.gxt2 = Some(gxt);
         self.gxt2_path = Some(path);
         self.tab = Tab::Comparison;
-        self.notice = Some("Loaded comparison file; use the Path field to load a second file for side-by-side view.".to_string());
+        self.notice = Some(format!(
+            "Loaded {name} for comparison; the Compare tab shows both files side by side.",
+        ));
     }
 
     /// Clear the comparison file.

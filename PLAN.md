@@ -1,6 +1,6 @@
 # GXT-FXT Editor — project plan
 
-**Status: v2.0 released — all scope items complete.**
+**Status: v2.1 released — all scope items complete.**
 
 The final released feature set:
 
@@ -60,6 +60,9 @@ gxt-viewer "/path/to/GTA2/data/e.gxt"
 - [x] Rename the project to GXT-FXT Editor
 - [x] Add the side-by-side language comparison view
 - [x] Create and push v2.0 tag
+- [x] Split the UI module; extend comparison to FXT files and make the
+      primary file editable while comparing
+- [x] Create and push v2.1 tag
 
 ## Credits
 

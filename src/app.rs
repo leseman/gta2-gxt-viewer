@@ -502,7 +502,7 @@ impl App {
     pub(crate) fn browse_for_comparison(&mut self) {
         let mut dialog = rfd::FileDialog::new()
             .set_title("Load comparison file")
-            .add_filter("GTA text files", &["gxt", "GXT"])
+            .add_filter("GTA text files", &["gxt", "fxt", "GXT", "FXT"])
             .add_filter("All files", &["*"]);
         if let Some(parent) = self.loaded_path.as_ref().and_then(|path| path.parent()) {
             dialog = dialog.set_directory(parent);

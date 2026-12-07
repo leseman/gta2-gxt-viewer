@@ -9,7 +9,7 @@ use crate::storage::{
     backup_file_to, format_bytes, read_file_limited, remember_last_path, restore_last_path,
     write_atomic,
 };
-use crate::ui::{append_credits, credit_colour};
+use crate::ui::widgets::{append_credits, credit_colour};
 use eframe::egui::{self, Color32};
 use std::path::PathBuf;
 

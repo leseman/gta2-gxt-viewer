@@ -1,8 +1,12 @@
 //! Shared rendering helpers: entry rows, styled text layout and the credits
 //! colour codes.
 
+use crate::app::SourceKind;
+use crate::fxt;
+use crate::gta1fxt;
+use crate::gxt::{self, GxtLanguage, GxtTextCodec};
 use crate::gxt::{styled_runs, GxtEntry};
-use eframe::egui::{self, Color32, FontId, Stroke};
+use eframe::egui::{self, Color32, FontId, RichText, Stroke};
 
 pub(super) const ROW_HEIGHT: f32 = 46.0;
 
@@ -256,4 +260,60 @@ pub(crate) fn credit_colour(code: char) -> Option<Color32> {
         'G' => Some(Color32::from_rgb(140, 220, 130)),
         _ => None,
     }
+}
+
+/// The shared multiline text editor with live format validation, used by the
+/// Entries tab and the comparison view's primary column.
+///
+/// Edits are applied to `entry.text` in place; the caller decides what a
+/// change means (dirty tracking, list refreshes). Returns the text edit's
+/// response so callers can react to edits and lost focus.
+pub(super) fn text_edit_box(
+    ui: &mut egui::Ui,
+    entry: &mut GxtEntry,
+    format: SourceKind,
+    language: GxtLanguage,
+    gta1_japanese: bool,
+) -> egui::Response {
+    ui.label(RichText::new("Edit text").strong());
+    let hint = if entry.markup {
+        "GTA2 text; # and & markers are kept as typed"
+    } else {
+        "GTA1 text; # and & are ordinary characters"
+    };
+    let response = ui.add(
+        egui::TextEdit::multiline(&mut entry.text)
+            .font(egui::TextStyle::Monospace)
+            .desired_rows(4)
+            .desired_width(ui.available_width())
+            .hint_text(hint),
+    );
+
+    let validation = match format {
+        SourceKind::PsxFxt => fxt::entry_units(entry).map(|_| ()),
+        SourceKind::Gta1Fxt => gta1fxt::validate_text(&entry.text, gta1_japanese),
+        SourceKind::Gxt => {
+            gxt::encode_text_with(&entry.text, GxtTextCodec::for_entry(language, &entry.key))
+                .map(|_| ())
+        }
+    };
+    match validation {
+        Ok(()) => {
+            let hint = match format {
+                SourceKind::PsxFxt => {
+                    "FXT words are separated by single spaces; markers are stored literally."
+                }
+                SourceKind::Gta1Fxt => {
+                    "Text is stored as Windows-1252 bytes; newlines are allowed."
+                }
+                SourceKind::Gxt => "Formatting markers are stored literally. Newlines are allowed.",
+            };
+            ui.label(RichText::new(hint).small().weak());
+        }
+        Err(error) => {
+            ui.colored_label(Color32::from_rgb(235, 110, 110), error);
+        }
+    }
+
+    response
 }

@@ -1,8 +1,11 @@
 //! Side-by-side comparison of two GTA2 `.gxt` files, aligned by key.
 
 use super::empty_state;
-use super::widgets::{entry_row, is_credits_key, text_job, ROW_HEIGHT, SPEAKER_COLOUR};
+use super::widgets::{
+    entry_row, is_credits_key, text_edit_box, text_job, ROW_HEIGHT, SPEAKER_COLOUR,
+};
 use crate::app::{App, SourceKind};
+use crate::gta1fxt::Gta1Info;
 use crate::gxt::{GxtEntry, GxtFile, GxtLanguage};
 use eframe::egui::{self, Color32, FontId, RichText};
 
@@ -73,7 +76,7 @@ impl App {
         {
             let entries1 = &gxt1.entries;
             let entries2 = &gxt2.entries;
-            let selected = self.selected;
+            let selected = self.comparison_selected;
             let visuals = ui.visuals().clone();
 
             egui::ScrollArea::vertical()
@@ -99,7 +102,7 @@ impl App {
         }
 
         if let Some(row) = clicked {
-            self.selected = row;
+            self.comparison_selected = row;
         }
     }
 
@@ -118,15 +121,20 @@ impl App {
         // an empty column.
         let (key_index1, key_index2, all_keys) = comparison_key_alignment(gxt1, gxt2);
 
-        let row = self.selected.min(all_keys.len().saturating_sub(1));
+        let row = self
+            .comparison_selected
+            .min(all_keys.len().saturating_sub(1));
         let selected_key = all_keys.get(row).copied();
 
-        let entry1 = selected_key
-            .and_then(|key| key_index1.get(key))
-            .and_then(|&index| gxt1.entries.get(index));
-        let entry2 = selected_key
-            .and_then(|key| key_index2.get(key))
-            .and_then(|&index| gxt2.entries.get(index));
+        let entry1_index = selected_key.and_then(|key| key_index1.get(key)).copied();
+        let entry2_index = selected_key.and_then(|key| key_index2.get(key)).copied();
+
+        let entry1 = entry1_index
+            .and_then(|index| gxt1.entries.get(index))
+            .cloned();
+        let entry2 = entry2_index
+            .and_then(|index| gxt2.entries.get(index))
+            .cloned();
 
         let key = selected_key.unwrap_or("");
         ui.add_space(6.0);
@@ -137,20 +145,51 @@ impl App {
 
         let label1 = source_label(self.format, gxt1);
         let label2 = source_label(self.gxt2_format, gxt2);
+        let language1 = gxt1.language;
+        let format1 = self.format;
+        let gta1_japanese = self.gta1_info.as_ref().is_some_and(Gta1Info::is_japanese);
 
+        // The primary column is editable when editing is unlocked (edits go
+        // through set_entry_text, so dirty tracking and saving work as
+        // usual); the comparison column is always read-only.
         ui.columns(2, |columns| {
             columns[0].label(RichText::new(format!("Primary — {label1}")).strong());
-            if let Some(entry) = entry1 {
-                comparison_entry_header(&mut columns[0], entry);
-                comparison_text_view(&mut columns[0], entry);
+            if let Some(mut entry) = entry1 {
+                comparison_entry_header(&mut columns[0], &entry);
+                comparison_text_view(&mut columns[0], &entry);
+                columns[0].add_space(8.0);
+                if self.locked {
+                    columns[0].horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("🔒 Editing is locked.").weak());
+                        if ui.button("Unlock editing…").clicked() {
+                            self.show_unlock_warning = true;
+                            self.unlock_error = None;
+                        }
+                    });
+                } else {
+                    let response = text_edit_box(
+                        &mut columns[0],
+                        &mut entry,
+                        format1,
+                        language1,
+                        gta1_japanese,
+                    );
+                    if response.changed() {
+                        if let Some(index) = entry1_index {
+                            self.set_entry_text(index, entry.text.clone());
+                        }
+                    }
+                }
             } else {
                 columns[0].label(RichText::new("No entry in primary file.").weak());
             }
 
             columns[1].label(RichText::new(format!("Comparison — {label2}")).strong());
             if let Some(entry) = entry2 {
-                comparison_entry_header(&mut columns[1], entry);
-                comparison_text_view(&mut columns[1], entry);
+                comparison_entry_header(&mut columns[1], &entry);
+                comparison_text_view(&mut columns[1], &entry);
+                columns[1].add_space(8.0);
+                columns[1].label(RichText::new("🔒 The comparison file is read-only.").weak());
             } else {
                 columns[1].label(RichText::new("No entry in comparison file.").weak());
             }

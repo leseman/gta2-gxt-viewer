@@ -3,13 +3,12 @@
 
 use super::empty_state;
 use super::widgets::{
-    entry_row, entry_row_job, is_credits_key, text_job, ROW_HEIGHT, SPEAKER_COLOUR,
+    entry_row, entry_row_job, is_credits_key, text_edit_box, text_job, ROW_HEIGHT, SPEAKER_COLOUR,
 };
 use crate::app::{App, EntryFilter, SourceKind};
-use crate::fxt;
-use crate::gta1fxt::{self, Gta1Info};
-use crate::gxt::{self, GxtTextCodec};
-use eframe::egui::{self, Color32, RichText};
+use crate::gta1fxt::Gta1Info;
+use crate::gxt::GxtLanguage;
+use eframe::egui::{self, RichText};
 
 impl App {
     pub(crate) fn entry_list(&mut self, ui: &mut egui::Ui) {
@@ -242,58 +241,18 @@ impl App {
                 }
             });
         } else {
-            ui.label(RichText::new("Edit text").strong());
-            let hint = if entry.markup {
-                "GTA2 text; # and & markers are kept as typed"
-            } else {
-                "GTA1 text; # and & are ordinary characters"
-            };
-            let response = ui.add(
-                egui::TextEdit::multiline(&mut entry.text)
-                    .font(egui::TextStyle::Monospace)
-                    .desired_rows(4)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(hint),
-            );
+            let language = self
+                .gxt
+                .as_ref()
+                .map_or(GxtLanguage::English, |gxt| gxt.language);
+            let gta1_japanese = self.gta1_info.as_ref().is_some_and(Gta1Info::is_japanese);
+            let response = text_edit_box(ui, &mut entry, self.format, language, gta1_japanese);
             if response.changed() {
                 self.set_entry_text(self.selected, entry.text.clone());
             }
             if response.lost_focus() {
                 self.recompute_filter();
                 self.ensure_selection();
-            }
-
-            let validation = match self.format {
-                SourceKind::PsxFxt => fxt::entry_units(&entry).map(|_| ()),
-                SourceKind::Gta1Fxt => gta1fxt::validate_text(
-                    &entry.text,
-                    self.gta1_info.as_ref().is_some_and(Gta1Info::is_japanese),
-                ),
-                SourceKind::Gxt => {
-                    let codec = self.gxt.as_ref().map_or(GxtTextCodec::Efigs, |gxt| {
-                        GxtTextCodec::for_entry(gxt.language, &entry.key)
-                    });
-                    gxt::encode_text_with(&entry.text, codec).map(|_| ())
-                }
-            };
-            match validation {
-                Ok(()) => {
-                    let hint = match self.format {
-                        SourceKind::PsxFxt => {
-                            "FXT words are separated by single spaces; markers are stored literally."
-                        }
-                        SourceKind::Gta1Fxt => {
-                            "Text is stored as Windows-1252 bytes; newlines are allowed."
-                        }
-                        SourceKind::Gxt => {
-                            "Formatting markers are stored literally. Newlines are allowed."
-                        }
-                    };
-                    ui.label(RichText::new(hint).small().weak());
-                }
-                Err(error) => {
-                    ui.colored_label(Color32::from_rgb(235, 110, 110), error);
-                }
             }
         }
 

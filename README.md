@@ -160,9 +160,10 @@ the entries that differ with `≠` (identical pairs show `=`). Selecting a row
 shows both files' versions side by side, including each file's format/language,
 speaker codes and raw code units.
 
-Comparison is read-only; the **Compare…** button is disabled until a file is
-loaded. While a comparison is loaded, the **Entries** tab keeps working on the
-primary file, so you can unlock editing and change its text as usual — the
+Comparison is read-only on the comparison file; the **Compare…** button is
+disabled until a file is loaded. After you unlock editing, the comparison
+view's **Primary** column offers the same editor as the Entries tab, so the
+primary file can be corrected while looking at the other language — the
 comparison file itself is never edited or written to. **Close comparison** in
 the toolbar unloads the second file.
 

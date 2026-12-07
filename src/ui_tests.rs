@@ -826,10 +826,11 @@ fn comparison_view_renders_and_aligns_entries_by_key() {
     app.tab = Tab::Comparison;
     let _ = render(&ctx, egui::RawInput::default(), |ui| app.comparison_tab(ui));
 
-    // Selecting the second row keeps both panes on the same key.
-    app.selected = 1;
+    // Selecting the second row keeps both panes on the same key, through the
+    // comparison's own selection that never touches the Entries tab's.
+    app.comparison_selected = 1;
     let _ = render(&ctx, egui::RawInput::default(), |ui| app.comparison_tab(ui));
-    assert_eq!(app.selected, 1);
+    assert_eq!(app.comparison_selected, 1);
 
     // The Entries tab stays available while a comparison is loaded, so the
     // primary file remains editable; the comparison file is never edited.
@@ -842,6 +843,12 @@ fn comparison_view_renders_and_aligns_entries_by_key() {
         .gxt2
         .as_ref()
         .is_some_and(|gxt2| gxt2.entries[0].text == "Bonjour"));
+
+    // Unlocked, the comparison view itself offers the editor for the primary
+    // column and keeps the comparison column read-only.
+    app.tab = Tab::Comparison;
+    let _ = render(&ctx, egui::RawInput::default(), |ui| app.comparison_tab(ui));
+    assert!(app.has_unsaved_changes());
 
     // Closing the comparison returns to the entries tab.
     app.clear_comparison();

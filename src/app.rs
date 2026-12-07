@@ -70,6 +70,9 @@ pub(crate) struct App {
     pub(crate) filter: EntryFilter,
     pub(crate) filtered: Vec<usize>,
     pub(crate) selected: usize,
+    /// Selected row of the comparison list (a row of the key alignment, not
+    /// an entry index into either file).
+    pub(crate) comparison_selected: usize,
     pub(crate) show_markers: bool,
     pub(crate) locked: bool,
     pub(crate) original_gxt: Option<GxtFile>,
@@ -110,6 +113,7 @@ impl App {
             filter: EntryFilter::All,
             filtered: Vec::new(),
             selected: 0,
+            comparison_selected: 0,
             show_markers: false,
             locked: true,
             original_gxt: None,
@@ -226,6 +230,7 @@ impl App {
         self.pending_load = None;
         self.scroll_to_selected = false;
         self.focus_search = false;
+        self.comparison_selected = 0;
     }
 
     pub(crate) fn request_load_path(&mut self, path: PathBuf) {
@@ -666,6 +671,7 @@ impl App {
         self.gxt2 = None;
         self.gxt2_path = None;
         self.gxt2_format = SourceKind::Gxt;
+        self.comparison_selected = 0;
         if self.tab == Tab::Comparison {
             self.tab = Tab::Entries;
         }
